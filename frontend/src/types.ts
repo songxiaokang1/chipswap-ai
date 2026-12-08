@@ -88,7 +88,7 @@ export interface ConditionSchemaResponse {
 
 export interface PrefilledField {
   value: string | number | null;
-  source: "bom_csv" | "ai_vision" | "manual" | "default" | "missing" | "optional_empty";
+  source: "bom_csv" | "bom_desc_inferred" | "ai_vision" | "manual" | "default" | "missing" | "optional_empty";
   confidence: "high" | "medium" | "low";
 }
 
@@ -96,6 +96,10 @@ export interface WorkingItem {
   uid: string;
   designator: string;
   mpn: string;
+  lcsc_code?: string;
+  catalog_source?: "local_verified" | "live_lcsc" | "unknown";
+  matched_live?: boolean;
+  typical_defaults?: Record<string, string | number>;
   package: string;
   quantity: number;
   matched_in_db: boolean;
@@ -110,6 +114,14 @@ export interface PrescreenItemDto {
   designator: string;
   mpn: string;
   raw_mpn: string;
+  lcsc_code?: string;
+  manufacturer?: string;
+  catalog_source?: "local_verified" | "live_lcsc" | "unknown";
+  matched_live?: boolean;
+  live_pdf_url?: string;
+  live_lcsc_url?: string;
+  live_unit_price_cny?: number | null;
+  typical_defaults?: Record<string, string | number>;
   matched_in_db: boolean;
   matched_category: string | null;
   package: string;
@@ -203,16 +215,24 @@ export interface BenchTestItem {
 
 export interface CandidateEvaluation {
   rule_version: string;
+  catalog_source?: "local_verified" | "live_lcsc";
   orig_mpn: string;
   orig_manufacturer: string;
   orig_package: string;
   orig_price_cny: number;
   orig_pdf: string;
+  orig_pdf_url?: string;
+  orig_lcsc_code?: string;
+  orig_lcsc_url?: string;
   cand_mpn: string;
   cand_manufacturer: string;
   cand_package: string;
   cand_price_cny: number;
   cand_pdf: string;
+  cand_pdf_url?: string;
+  cand_lcsc_code?: string;
+  cand_lcsc_url?: string;
+  cand_stock?: number;
   cand_verification_status: string;
   category: string;
   status: "GREEN" | "YELLOW" | "RED" | "REVIEW_REQUIRED";

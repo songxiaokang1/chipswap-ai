@@ -2,12 +2,12 @@ import { memo } from "react";
 import { CheckIcon, DownloadIcon } from "./Icons";
 
 interface StepHeaderProps {
-  hasAuditResult: boolean;
+  currentStep: 1 | 2 | 3;
   auditId: number | null;
 }
 
 export const StepHeader = memo(function StepHeader({
-  hasAuditResult,
+  currentStep,
   auditId,
 }: StepHeaderProps) {
   return (
@@ -16,25 +16,30 @@ export const StepHeader = memo(function StepHeader({
 
       <div className="stepper-wrap">
         <div className="stepper" aria-label="三步式预审流程">
-          <span className="step-item done">
-            <CheckIcon size={12} /> 粗筛预填
+          <span className={`step-item ${currentStep > 1 ? "done" : "active"}`}>
+            {currentStep > 1 ? <CheckIcon size={12} /> : <span className="step-num">1</span>}
+            粗筛预填
           </span>
           <span className="step-sep" aria-hidden="true">
             →
           </span>
-          <span className={`step-item ${hasAuditResult ? "done" : "active"}`}>
-            {hasAuditResult ? <CheckIcon size={12} /> : <span className="step-num">2</span>}
+          <span
+            className={`step-item ${
+              currentStep > 2 ? "done" : currentStep === 2 ? "active" : ""
+            }`}
+          >
+            {currentStep > 2 ? <CheckIcon size={12} /> : <span className="step-num">2</span>}
             工况与封装确认
           </span>
           <span className="step-sep" aria-hidden="true">
             →
           </span>
-          <span className={`step-item ${hasAuditResult ? "active" : ""}`}>
+          <span className={`step-item ${currentStep === 3 ? "active" : ""}`}>
             <span className="step-num">3</span> 确定性预审交付
           </span>
         </div>
 
-        {auditId !== null ? (
+        {auditId !== null && currentStep === 3 ? (
           <a
             className="btn"
             href={`/api/bom/export/${auditId}`}

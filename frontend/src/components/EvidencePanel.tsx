@@ -112,6 +112,58 @@ export const EvidencePanel = memo(function EvidencePanel({
             />
           </div>
         </div>
+      ) : candidate && (candidate.cand_pdf_url || candidate.orig_pdf_url || candidate.cand_lcsc_url) ? (
+        <div className="topology-card" style={{ marginBottom: 10 }}>
+          <div className="section-subhead" style={{ marginTop: 0, marginBottom: 6 }}>
+            <span>立创实时库官方 Datasheet</span>
+            {candidate.cand_lcsc_code ? (
+              <small className="mono">{candidate.cand_lcsc_code}</small>
+            ) : null}
+          </div>
+          <div style={{ fontSize: 12, color: "var(--ink-2)", marginBottom: 8, lineHeight: 1.5 }}>
+            实时库存：
+            <strong className="tabular">
+              {typeof candidate.cand_stock === "number" ? candidate.cand_stock.toLocaleString() : "-"}
+            </strong>
+            {" · "}参考价：
+            <strong className="tabular">¥{candidate.cand_price_cny.toFixed(3)}</strong>
+          </div>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+            {candidate.cand_pdf_url ? (
+              <a
+                className="btn"
+                style={{ fontSize: 11.5, padding: "4px 9px" }}
+                href={candidate.cand_pdf_url}
+                target="_blank"
+                rel="noreferrer"
+              >
+                国产候选 PDF <ExternalLinkIcon size={11} />
+              </a>
+            ) : null}
+            {candidate.orig_pdf_url ? (
+              <a
+                className="btn"
+                style={{ fontSize: 11.5, padding: "4px 9px" }}
+                href={candidate.orig_pdf_url}
+                target="_blank"
+                rel="noreferrer"
+              >
+                原厂官方 PDF <ExternalLinkIcon size={11} />
+              </a>
+            ) : null}
+            {candidate.cand_lcsc_url ? (
+              <a
+                className="locate-btn"
+                style={{ fontSize: 11.5, padding: "4px 8px" }}
+                href={candidate.cand_lcsc_url}
+                target="_blank"
+                rel="noreferrer"
+              >
+                立创详情页 <ExternalLinkIcon size={11} />
+              </a>
+            ) : null}
+          </div>
+        </div>
       ) : null}
 
       {/* ECO 分压示意 / 静态边界标签 */}

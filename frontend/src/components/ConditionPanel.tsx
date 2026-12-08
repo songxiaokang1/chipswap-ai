@@ -26,6 +26,7 @@ interface ConditionPanelProps {
   onChangePdfPrescreenPage: (page: number) => void;
   prescreenBusy: boolean;
   onUpdateField: (uid: string, key: string, value: string) => void;
+  onFillTypicalConditions: () => void;
   availablePackages: AvailablePackages;
   packagePolicy: PackagePolicy;
   onPackagePolicyChange: (policy: PackagePolicy) => void;
@@ -85,6 +86,7 @@ export const ConditionPanel = memo(function ConditionPanel({
   onChangePdfPrescreenPage,
   prescreenBusy,
   onUpdateField,
+  onFillTypicalConditions,
   availablePackages,
   packagePolicy,
   onPackagePolicyChange,
@@ -123,6 +125,18 @@ export const ConditionPanel = memo(function ConditionPanel({
       return v === null || v === undefined || String(v).trim() === "";
     }).length;
   }, [activeItem]);
+
+  const anyMissingInBom = useMemo(
+    () =>
+      items.some((it) =>
+        it.condition_schema.some((f) => {
+          if (!f.required) return false;
+          const v = it.subcircuit[f.key];
+          return v === null || v === undefined || String(v).trim() === "";
+        })
+      ),
+    [items]
+  );
 
   return (
     <aside className="glass-panel panel-enter" aria-label="器件与工况确认">
@@ -274,8 +288,25 @@ export const ConditionPanel = memo(function ConditionPanel({
                     onChange={() => onToggleItemChecked(it.uid)}
                   />
                   <span className="item-des tabular">{it.designator}</span>
-                  <span className="item-mpn">{it.mpn}</span>
-                  <span className="item-pkg mono">{it.package || "-"}</span>
+                  <span className="item-mpn" title={it.mpn} style={{ minWidth: 0, flex: 1 }}>
+                    {it.mpn}
+                    {it.catalog_source === "live_lcsc" ? (
+                      <span
+                        className="micro-badge"
+                        style={{ marginLeft: 5, fontSize: 10, padding: "0 4px" }}
+                        title="库外型号：已通过立创实时库识别"
+                      >
+                        实时库
+                      </span>
+                    ) : null}
+                  </span>
+                  <span
+                    className="item-pkg mono"
+                    title={it.package || "-"}
+                    style={{ maxWidth: 86, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                  >
+                    {(it.package || "-").split("_")[0]}
+                  </span>
                 </div>
               );
             })}
@@ -288,7 +319,20 @@ export const ConditionPanel = memo(function ConditionPanel({
         <div>
           <div className="section-subhead">
             <span>{activeItem.designator} 局部电路工况</span>
-            {missingCount > 0 ? <small style={{ color: "var(--amber)" }}>{missingCount} 项必填</small> : null}
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+              {missingCount > 0 ? <small style={{ color: "var(--amber)" }}>{missingCount} 项必填</small> : null}
+              {anyMissingInBom ? (
+                <button
+                  type="button"
+                  className="locate-btn"
+                  style={{ padding: "1px 6px", fontSize: 11 }}
+                  onClick={onFillTypicalConditions}
+                  title="为所有缺参芯片按品类预填典型假设工况（可随时修改）"
+                >
+                  补全典型工况
+                </button>
+              ) : null}
+            </span>
           </div>
 
           <div className="cond-grid">

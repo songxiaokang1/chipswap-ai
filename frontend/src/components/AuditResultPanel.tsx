@@ -2,13 +2,15 @@ import { memo } from "react";
 import type {
   AuditEntry,
   CandidateEvaluation,
+  ConfirmedAuditResponse,
   ModTolerance,
   PdfEvidenceFocus,
   SubcircuitCheck,
 } from "../types";
-import { AlertIcon, ArrowRightIcon, CheckIcon, ShieldCheckIcon, XIcon } from "./Icons";
+import { AlertIcon, ArrowRightIcon, CheckIcon, ExternalLinkIcon, ShieldCheckIcon, XIcon } from "./Icons";
 
 interface AuditResultPanelProps {
+  auditSummary?: ConfirmedAuditResponse | null;
   entry: AuditEntry | null;
   selectedCandidate: CandidateEvaluation | null;
   onSelectCandidate: (candMpn: string) => void;
@@ -57,6 +59,7 @@ function statusLabel(status: string, modCode: string): string {
 }
 
 export const AuditResultPanel = memo(function AuditResultPanel({
+  auditSummary,
   entry,
   selectedCandidate,
   onSelectCandidate,
@@ -138,14 +141,51 @@ export const AuditResultPanel = memo(function AuditResultPanel({
                 cand.cand_verification_status === "VERIFIED" ? "green" : "amber"
               }`}
             >
-              <ShieldCheckIcon size={11} /> {cand.cand_verification_status}
+              <ShieldCheckIcon size={11} />{" "}
+              {cand.cand_verification_status === "PROVISIONAL_LIVE"
+                ? "在线初筛 · 待核验"
+                : cand.cand_verification_status}
             </span>
           ) : null}
         </div>
       </div>
 
+      {auditSummary && auditSummary.total_items > 1 ? (
+        <div
+          className="tabular"
+          style={{
+            display: "flex",
+            flexWrap: "wrap",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            padding: "6px 10px",
+            marginBottom: 10,
+            borderRadius: 10,
+            background: "rgba(255,255,255,0.55)",
+            border: "1px solid var(--line)",
+            fontSize: 12,
+            color: "var(--ink-2)",
+          }}
+        >
+          <span>
+            整板核心 IC <strong>{auditSummary.total_items}</strong> 颗 · 已匹配国产替代{" "}
+            <strong style={{ color: "var(--cobalt)" }}>
+              {auditSummary.items.filter((x) => Boolean(x.best_candidate)).length}
+            </strong>{" "}
+            颗 · 直替/已国产{" "}
+            <strong style={{ color: "var(--green)" }}>{auditSummary.green_count}</strong> 颗
+          </span>
+          {auditSummary.cost_saving_pct > 0 ? (
+            <span style={{ color: "var(--green)", fontWeight: 600 }}>
+              已核价降本 {auditSummary.cost_saving_pct}%
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+
       {!cand ? (
-        <div className="notice-strip warn">
+        <div className={`notice-strip ${entry.best_status === "GREEN" ? "" : "warn"}`}>
           <span>{entry.note || "当前条件下暂无匹配候选料，请调整封装偏好或放宽过滤条件。"}</span>
         </div>
       ) : (
@@ -177,12 +217,19 @@ export const AuditResultPanel = memo(function AuditResultPanel({
                   <div className="cand-card-bottom tabular">
                     <span className="cand-metrics">
                       <span>
-                        降本
-                        <strong>
-                          {c.price_saving_pct > 0
-                            ? `-${c.price_saving_pct}%`
-                            : `${c.price_saving_pct}%`}
-                        </strong>
+                        {c.price_saving_pct > 0 ? (
+                          <>
+                            降本 <strong style={{ color: "var(--green)" }}>{c.price_saving_pct}%</strong>
+                          </>
+                        ) : c.price_saving_pct < 0 ? (
+                          <>
+                            溢价 <strong style={{ color: "var(--amber)" }}>+{Math.abs(c.price_saving_pct)}%</strong>
+                          </>
+                        ) : (
+                          <>
+                            价格 <strong>持平</strong>
+                          </>
+                        )}
                       </span>
                       <span>
                         评分<strong>{Math.round(score)}</strong>
@@ -273,16 +320,30 @@ export const AuditResultPanel = memo(function AuditResultPanel({
                         </span>
                       </td>
                       <td style={{ textAlign: "right" }}>
-                        <button
-                          type="button"
-                          className={`locate-btn${isFocused ? " active" : ""}`}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            triggerCheckEvidence(chk);
-                          }}
-                        >
-                          P.2 定位 <ArrowRightIcon size={11} />
-                        </button>
+                        {cand.cand_pdf ? (
+                          <button
+                            type="button"
+                            className={`locate-btn${isFocused ? " active" : ""}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              triggerCheckEvidence(chk);
+                            }}
+                          >
+                            P.2 定位 <ArrowRightIcon size={11} />
+                          </button>
+                        ) : cand.cand_pdf_url ? (
+                          <a
+                            className="locate-btn"
+                            href={cand.cand_pdf_url}
+                            target="_blank"
+                            rel="noreferrer"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            官方 PDF <ExternalLinkIcon size={11} />
+                          </a>
+                        ) : (
+                          <span style={{ fontSize: 11, color: "var(--ink-3)" }}>在线初筛</span>
+                        )}
                       </td>
                     </tr>
                   );
@@ -309,6 +370,13 @@ export const AuditResultPanel = memo(function AuditResultPanel({
                   </tr>
                 </thead>
                 <tbody>
+                  {cand.pin_comparisons.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} style={{ color: "var(--ink-3)", fontSize: 12, padding: "10px 4px" }}>
+                        在线实时库候选尚未完成逐引脚 PDF 入库核对，请点击右侧「国产候选 PDF / 原厂官方 PDF」复核引脚顺序。
+                      </td>
+                    </tr>
+                  ) : null}
                   {cand.pin_comparisons.map((pin) => (
                     <tr
                       key={pin.pin_number}

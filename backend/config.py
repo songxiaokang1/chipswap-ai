@@ -9,6 +9,29 @@ DATA_DIR = BASE_DIR / "data"
 DATASHEET_DIR = DATA_DIR / "datasheets"
 UPLOAD_DIR = DATA_DIR / "uploads"
 
+
+def _load_dotenv_file(env_path: Path) -> None:
+    """纯标准库自动加载项目根目录 .env（不覆盖已显式设置的系统环境变量）"""
+    if not env_path.exists() or not env_path.is_file():
+        return
+    try:
+        for raw_line in env_path.read_text(encoding="utf-8-sig").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1]
+            if key and key not in os.environ:
+                os.environ[key] = val
+    except Exception:
+        pass
+
+
+_load_dotenv_file(BASE_DIR / ".env")
+
 for _dir in (DATA_DIR, DATASHEET_DIR, UPLOAD_DIR):
     _dir.mkdir(parents=True, exist_ok=True)
 
@@ -56,6 +79,11 @@ class Settings:
     MAX_HEAVY_CONCURRENCY: int = int(os.getenv("MAX_HEAVY_CONCURRENCY", "3"))
     RATE_LIMIT_AUDIT_PER_MIN: int = int(os.getenv("RATE_LIMIT_AUDIT_PER_MIN", "60"))
     RATE_LIMIT_PRESCREEN_PER_MIN: int = int(os.getenv("RATE_LIMIT_PRESCREEN_PER_MIN", "30"))
+    LIVE_CATALOG_ENABLED: bool = os.getenv("LIVE_CATALOG_ENABLED", "true").strip().lower() == "true"
+    LIVE_CATALOG_TIMEOUT_SEC: float = float(os.getenv("LIVE_CATALOG_TIMEOUT_SEC", "6.0"))
+    # MaaS 额度保护：默认仅在库外复杂芯片国产提名/图档视觉/PDF入库时按需调用，且严格缓存+单次上限
+    MAAS_MAX_RECALL_CALLS_PER_BOM: int = int(os.getenv("MAAS_MAX_RECALL_CALLS_PER_BOM", "5"))
+    MAAS_ADVICE_ENABLED: bool = os.getenv("MAAS_ADVICE_ENABLED", "false").strip().lower() == "true"
 
     @property
     def is_prod(self) -> bool:

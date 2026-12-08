@@ -104,6 +104,10 @@ function dtoToWorkingItems(dtos: PrescreenItemDto[]): WorkingItem[] {
       uid: `${d.designator}-${d.mpn}-${idx}`,
       designator: d.designator,
       mpn: d.mpn,
+      lcsc_code: d.lcsc_code || "",
+      catalog_source: d.catalog_source,
+      matched_live: d.matched_live,
+      typical_defaults: d.typical_defaults,
       package: d.package,
       quantity: d.quantity,
       matched_in_db: d.matched_in_db,
@@ -168,6 +172,7 @@ export default function App() {
 
   const [prescreenBusy, setPrescreenBusy] = useState(false);
   const [auditBusy, setAuditBusy] = useState(false);
+  const [workflowStep, setWorkflowStep] = useState<1 | 2 | 3>(1);
   const [notice, setNotice] = useState<{ tone: "info" | "warn" | "error"; text: string } | null>(
     null
   );
@@ -216,6 +221,7 @@ export default function App() {
           items: targetItems.map((it) => ({
             designator: it.designator,
             mpn: it.mpn,
+            lcsc_code: it.lcsc_code || "",
             package: it.package,
             quantity: it.quantity,
             subcircuit: it.subcircuit,
@@ -230,9 +236,23 @@ export default function App() {
         });
         startTransition(() => {
           setAuditResult(res);
+          setWorkflowStep(3);
           const matchEntry =
-            (focusMpn ? res.items.find((e) => e.bom_item.mpn === focusMpn) : null) ??
+            (focusMpn
+              ? res.items.find(
+                  (e) => e.bom_item.mpn === focusMpn && (e.best_candidate || e.best_status === "GREEN")
+                )
+              : null) ??
+            res.items.find((e) => e.best_candidate && e.best_status === "GREEN") ??
+            res.items.find((e) => Boolean(e.best_candidate)) ??
             res.items[0];
+          if (matchEntry) {
+            const matchedWorking = targetItems.find(
+              (t) =>
+                t.designator === matchEntry.bom_item.designator && t.mpn === matchEntry.bom_item.mpn
+            );
+            if (matchedWorking) setActiveUid(matchedWorking.uid);
+          }
           const best = matchEntry?.best_candidate ?? null;
           setSelectedCandMpn(best?.cand_mpn ?? null);
           setActiveRuleId(null);
@@ -401,6 +421,10 @@ export default function App() {
 
   const runPrescreenFile = useCallback(async (file: File, page = 1) => {
     setPrescreenBusy(true);
+    setWorkflowStep(1);
+    setAuditResult(null);
+    setSelectedCandMpn(null);
+    setEvidenceFocus(null);
     setNotice(null);
     try {
       const res = await prescreenFile(file, page);
@@ -419,6 +443,8 @@ export default function App() {
       const mapped = dtoToWorkingItems(res.detected_items);
       setItems(mapped);
       if (mapped[0]) setActiveUid(mapped[0].uid);
+      setWorkflowStep(2);
+      setNotice({ tone: "info", text: res.message });
     } catch (err) {
       setNotice({
         tone: "error",
@@ -446,6 +472,7 @@ export default function App() {
   );
 
   const handleUpdateField = useCallback((uid: string, key: string, value: string) => {
+    setWorkflowStep(2);
     setItems((prev) =>
       prev.map((it) => {
         if (it.uid !== uid) return it;
@@ -465,12 +492,14 @@ export default function App() {
   }, []);
 
   const handleToggleItemChecked = useCallback((uid: string) => {
+    setWorkflowStep(2);
     setItems((prev) =>
       prev.map((it) => (it.uid === uid ? { ...it, selected: !it.selected } : it))
     );
   }, []);
 
   const handleTogglePreferredPackage = useCallback((pkg: string) => {
+    setWorkflowStep(2);
     const key = pkg.toUpperCase();
     setPreferredPackages((prev) => {
       const next = new Set(prev);
@@ -599,6 +628,36 @@ export default function App() {
     });
   }, []);
 
+  const handleFillTypicalConditions = useCallback(() => {
+    let filledCount = 0;
+    setItems((prev) =>
+      prev.map((it) => {
+        const defs = it.typical_defaults;
+        if (!defs) return it;
+        const nextSub = { ...it.subcircuit };
+        const nextMeta = { ...it.fieldMeta };
+        let changed = false;
+        for (const f of it.condition_schema) {
+          const cur = nextSub[f.key];
+          const isEmpty = cur === null || cur === undefined || String(cur).trim() === "";
+          if (isEmpty && defs[f.key] !== undefined) {
+            nextSub[f.key] = defs[f.key];
+            nextMeta[f.key] = { source: "default", confidence: "medium" };
+            filledCount += 1;
+            changed = true;
+          }
+        }
+        return changed ? { ...it, subcircuit: nextSub, fieldMeta: nextMeta } : it;
+      })
+    );
+    if (filledCount > 0) {
+      setNotice({
+        tone: "info",
+        text: `已按芯片品类自动补全 ${filledCount} 项典型工况假设值（请结合实际电路核对后执行预审）。`,
+      });
+    }
+  }, []);
+
   const handleJumpToSingle = useCallback(
     (mpn: string) => {
       setDrawer("none");
@@ -618,7 +677,7 @@ export default function App() {
 
       <main className="page-shell">
         <StepHeader
-          hasAuditResult={Boolean(auditResult)}
+          currentStep={prescreenBusy ? 1 : workflowStep}
           auditId={auditResult?.audit_id ?? null}
         />
 
@@ -648,20 +707,31 @@ export default function App() {
             onChangePdfPrescreenPage={handleChangePdfPrescreenPage}
             prescreenBusy={prescreenBusy}
             onUpdateField={handleUpdateField}
+            onFillTypicalConditions={handleFillTypicalConditions}
             availablePackages={availablePackages}
             packagePolicy={packagePolicy}
-            onPackagePolicyChange={setPackagePolicy}
+            onPackagePolicyChange={(p) => {
+              setWorkflowStep(2);
+              setPackagePolicy(p);
+            }}
             preferredPackages={preferredPackages}
             onTogglePreferredPackage={handleTogglePreferredPackage}
             filterMode={filterMode}
-            onFilterModeChange={setFilterMode}
+            onFilterModeChange={(m) => {
+              setWorkflowStep(2);
+              setFilterMode(m);
+            }}
             modTolerance={modTolerance}
-            onModToleranceChange={setModTolerance}
+            onModToleranceChange={(t) => {
+              setWorkflowStep(2);
+              setModTolerance(t);
+            }}
             onRunAudit={handleRunAudit}
             auditBusy={auditBusy}
           />
 
           <AuditResultPanel
+            auditSummary={auditResult}
             entry={activeAuditEntry}
             selectedCandidate={selectedCandidate}
             onSelectCandidate={handleSelectCandidate}

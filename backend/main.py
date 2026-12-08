@@ -24,6 +24,7 @@ from backend.compatibility_engine import audit_bom, evaluate_pair, parse_bom_byt
 from backend.component_validator import validate_component_record
 from backend.config import BASE_DIR, DATASHEET_DIR, settings
 from backend.database import BomAudit, Component, SessionLocal, get_db, init_db
+from backend.live_catalog import download_lcsc_datasheet_bytes
 from backend.pdf_pipeline import ingest_datasheet_pdf, render_page_with_highlight
 from backend.security import (
     Actor,
@@ -85,6 +86,7 @@ def health_check(db: Session = Depends(get_db)):
         "database_mode": "huaweicloud-rds" if settings.is_rds else "local-sqlite",
         "cache": cache.stats(),
         "maas_enabled": settings.maas_enabled,
+        "live_catalog_enabled": settings.LIVE_CATALOG_ENABLED,
         "components_count": comp_count,
         "verified_components_count": verified_count,
     }
@@ -215,6 +217,7 @@ class PackagePreferenceModel(BaseModel):
 class ConfirmedItemModel(BaseModel):
     designator: str = Field(default="U1", max_length=64)
     mpn: str = Field(..., min_length=1, max_length=128)
+    lcsc_code: Optional[str] = Field(default="", max_length=32)
     package: Optional[str] = Field(default="", max_length=64)
     quantity: int = Field(default=1, ge=1, le=1_000_000)
     subcircuit: dict[str, Any] = Field(default_factory=dict)
@@ -256,6 +259,7 @@ def _normalize_confirmed_item(idx: int, item: ConfirmedItemModel) -> dict[str, A
         "row_number": idx + 1,
         "designator": (item.designator or f"U{idx + 1}").strip() or f"U{idx + 1}",
         "mpn": item.mpn.strip(),
+        "lcsc_code": (item.lcsc_code or "").strip().upper(),
         "package": (item.package or "").strip(),
         "quantity": int(item.quantity),
         "comment": str(sub.get("comment") or "").strip(),
@@ -440,6 +444,39 @@ def _write_excel_row(ws, values: list[object]) -> None:
             cell.data_type = "s"
 
 
+@app.get("/api/audits")
+def list_recent_audits(
+    request: Request,
+    limit: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db),
+):
+    """查询当前会话（或工程师全量）的历史预审记录，严格执行对象级归属隔离"""
+    actor = get_current_actor(request)
+    if not actor.is_engineer and not actor.actor_id:
+        return []
+    q = db.query(BomAudit)
+    if not actor.is_engineer:
+        q = q.filter(BomAudit.owner_id == actor.actor_id)
+    rows = q.order_by(BomAudit.id.desc()).limit(limit).all()
+    return [
+        {
+            "audit_id": r.id,
+            "filename": r.filename,
+            "total_items": r.total_items,
+            "green_count": r.green_count,
+            "yellow_count": r.yellow_count,
+            "red_count": r.red_count,
+            "unmatched_count": r.unmatched_count,
+            "cost_before_cny": r.cost_before_cny,
+            "cost_after_cny": r.cost_after_cny,
+            "cost_saving_pct": r.cost_saving_pct,
+            "used_maas": r.used_maas,
+            "created_at": r.created_at.isoformat() if r.created_at else None,
+        }
+        for r in rows
+    ]
+
+
 @app.get("/api/bom/export/{audit_id}")
 def export_bom_excel(
     audit_id: int,
@@ -509,32 +546,44 @@ def export_bom_excel(
         bi = entry["bom_item"]
         best = entry.get("best_candidate")
         if not best:
+            live_orig = entry.get("live_orig") or {}
+            is_already_domestic = entry.get("best_status") == "GREEN" and live_orig.get("origin_type") == "domestic"
+            orig_price_cell: object = (
+                float(live_orig["unit_price_cny"])
+                if isinstance(live_orig.get("unit_price_cny"), (int, float))
+                else "-"
+            )
             _write_excel_row(
                 ws,
                 [
                     bi["designator"],
                     bi["mpn"],
-                    bi["package"],
+                    bi["package"] or live_orig.get("package", ""),
                     int(bi["quantity"]),
-                    "-",
-                    "未匹配/歧义",
-                    "否",
-                    "-",
-                    "-",
+                    orig_price_cell,
+                    "沿用原件(本身国产)" if is_already_domestic else "未匹配/待复核",
+                    "沿用原件" if is_already_domestic else "否",
+                    "L0" if is_already_domestic else "-",
+                    orig_price_cell if is_already_domestic else "-",
                     entry["best_status"],
-                    "-",
-                    "-",
+                    0.0 if is_already_domestic else "-",
+                    "无需替换" if is_already_domestic else "-",
                     entry.get("note", ""),
                     pkg_policy_label,
-                    "未命中",
+                    "原位沿用" if is_already_domestic else "未命中",
                     "-",
                 ],
             )
             continue
+        default_eco_desc = (
+            "无（L0 零改动原位直替）"
+            if best.get("status") == "GREEN"
+            else ("红灯阻断，禁止替换" if best.get("status") == "RED" else "无 ECO 补丁（需人工复核手册引脚与热阻）")
+        )
         eco_text = "；".join(
             f"[{'已复验' if p.get('verified') else '待复核'}|{p['type']}] {p['target']}: {p['action']}"
             for p in best.get("eco_patches", [])
-        ) or "无（L0 零改动原位直替）"
+        ) or default_eco_desc
         pm = best.get("package_match") or {}
         pkg_hit_text = (
             f"{'命中' if pm.get('matched') else '未命中'} | {pm.get('match_reason', '')}"
@@ -619,6 +668,40 @@ async def upload_and_ingest_datasheet(
                 hint_mpn,
                 origin_type,
                 unit_price_cny,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+class IngestFromUrlRequest(BaseModel):
+    mpn: str = Field(..., min_length=1, max_length=128)
+    pdf_url: str = Field(..., min_length=8, max_length=1024)
+    origin_type: Literal["domestic", "imported"] = "domestic"
+    unit_price_cny: Optional[float] = Field(default=None, ge=0.0, le=100000.0)
+
+
+@app.post("/api/datasheets/ingest-from-url")
+async def ingest_datasheet_from_lcsc_url(
+    payload: IngestFromUrlRequest,
+    _actor: Actor = Depends(require_engineer),
+    db: Session = Depends(get_db),
+):
+    """一键从立创官方 CDN 拉取 Datasheet PDF 并执行关键页抽取与四道防错入库"""
+    async with HEAVY_TASK_SEMAPHORE:
+        try:
+            pdf_bytes, pdf_name = await anyio.to_thread.run_sync(
+                download_lcsc_datasheet_bytes, payload.pdf_url, payload.mpn
+            )
+            return await anyio.to_thread.run_sync(
+                ingest_datasheet_pdf,
+                db,
+                pdf_bytes,
+                pdf_name,
+                payload.mpn,
+                payload.origin_type,
+                payload.unit_price_cny,
             )
         except PermissionError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc

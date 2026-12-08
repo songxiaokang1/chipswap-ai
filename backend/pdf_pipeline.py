@@ -296,15 +296,30 @@ def ingest_datasheet_pdf(
             pdf_path.unlink(missing_ok=True)
         raise
 
+    def _safe_int(val: Any, default: int = 0) -> int:
+        try:
+            return int(float(val))
+        except (TypeError, ValueError):
+            return default
+
+    def _safe_float(val: Any, default: float | None = None) -> float | None:
+        if val is None or val == "" or isinstance(val, bool):
+            return default
+        try:
+            return float(val)
+        except (TypeError, ValueError):
+            m = re.search(r"[+-]?\d+(?:\.\d+)?", str(val))
+            return float(m.group(0)) if m else default
+
     comp = existing_comp
     if comp:
-        comp.manufacturer = parsed.get("manufacturer", comp.manufacturer)
-        comp.origin_type = parsed.get("origin_type", comp.origin_type)
-        comp.category = parsed.get("category", comp.category)
-        comp.package = parsed.get("package", comp.package)
-        comp.pin_count = int(parsed.get("pin_count", comp.pin_count or 0))
-        comp.unit_price_cny = float(parsed.get("unit_price_cny", comp.unit_price_cny or 1.0))
-        comp.description = parsed.get("description", comp.description)
+        comp.manufacturer = str(parsed.get("manufacturer") or comp.manufacturer or "Unknown")
+        comp.origin_type = str(parsed.get("origin_type") or comp.origin_type or "domestic")
+        comp.category = str(parsed.get("category") or comp.category or "General-IC")
+        comp.package = str(parsed.get("package") or comp.package or "SOIC-8")
+        comp.pin_count = _safe_int(parsed.get("pin_count"), comp.pin_count or 0)
+        comp.unit_price_cny = _safe_float(parsed.get("unit_price_cny"), comp.unit_price_cny or 1.0) or 1.0
+        comp.description = str(parsed.get("description") or comp.description or "")
         comp.datasheet_file = safe_name
         comp.datasheet_pages = locator["total_pages"]
         comp.verification_status = gate["verification_status"]
@@ -315,14 +330,14 @@ def ingest_datasheet_pdf(
     else:
         comp = Component(
             mpn=mpn,
-            manufacturer=parsed.get("manufacturer", "Unknown"),
-            origin_type=parsed.get("origin_type", "domestic"),
-            category=parsed.get("category", "LDO"),
-            package=parsed.get("package", "SOIC-8"),
-            pin_count=int(parsed.get("pin_count", 0)),
-            unit_price_cny=float(parsed.get("unit_price_cny", 1.0)),
+            manufacturer=str(parsed.get("manufacturer") or "Unknown"),
+            origin_type=str(parsed.get("origin_type") or "domestic"),
+            category=str(parsed.get("category") or "General-IC"),
+            package=str(parsed.get("package") or "SOIC-8"),
+            pin_count=_safe_int(parsed.get("pin_count"), 0),
+            unit_price_cny=_safe_float(parsed.get("unit_price_cny"), 1.0) or 1.0,
             lifecycle="Active",
-            description=parsed.get("description", ""),
+            description=str(parsed.get("description") or ""),
             datasheet_file=safe_name,
             datasheet_pages=locator["total_pages"],
             verification_status=gate["verification_status"],
@@ -332,32 +347,40 @@ def ingest_datasheet_pdf(
         db.add(comp)
         db.flush()
 
-    for sp in parsed.get("specs", []):
+    for sp in parsed.get("specs") or []:
+        if not isinstance(sp, dict) or not sp.get("param_key"):
+            continue
         db.add(
             ComponentSpec(
                 component_id=comp.id,
-                param_key=sp["param_key"],
-                param_label=sp.get("param_label", sp["param_key"]),
-                rating_type=sp.get("rating_type", "RECOMMENDED"),
-                value_num=sp.get("value_num"),
+                param_key=str(sp["param_key"]).strip(),
+                param_label=str(sp.get("param_label") or sp["param_key"]).strip(),
+                rating_type=str(sp.get("rating_type") or "RECOMMENDED").strip().upper(),
+                value_num=_safe_float(sp.get("value_num"), None),
                 value_text=str(sp.get("value_text", "")),
-                unit=sp.get("unit", ""),
-                test_condition=sp.get("test_condition", ""),
-                page_number=int(sp.get("page_number", 1)),
-                evidence_snippet=sp.get("evidence_snippet", ""),
-                highlight_keyword=sp.get("highlight_keyword", ""),
+                unit=str(sp.get("unit", "")),
+                test_condition=str(sp.get("test_condition", "")),
+                page_number=max(1, _safe_int(sp.get("page_number"), 1)),
+                evidence_snippet=str(sp.get("evidence_snippet", "")),
+                highlight_keyword=str(sp.get("highlight_keyword", "")),
             )
         )
 
-    for pin in parsed.get("pinouts", []):
+    for pin in parsed.get("pinouts") or []:
+        if not isinstance(pin, dict):
+            continue
+        pnum = _safe_int(pin.get("pin_number"), 0)
+        pname = str(pin.get("pin_name") or "").strip()
+        if pnum <= 0 or not pname:
+            continue
         db.add(
             ComponentPinout(
                 component_id=comp.id,
-                pin_number=int(pin["pin_number"]),
-                pin_name=str(pin["pin_name"]),
+                pin_number=pnum,
+                pin_name=pname,
                 pin_function=str(pin.get("pin_function", "")),
-                canonical_role=str(pin.get("canonical_role", pin["pin_name"])).upper(),
-                page_number=int(pin.get("page_number", 1)),
+                canonical_role=str(pin.get("canonical_role") or pname).upper(),
+                page_number=max(1, _safe_int(pin.get("page_number"), 1)),
             )
         )
 

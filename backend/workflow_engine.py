@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import re
@@ -13,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from backend.config import settings
 from backend.database import Component
+from backend.live_catalog import lookup_live_component
 
 # ==================== 1. 动态工况 Schema 定义 ====================
 
@@ -177,6 +179,20 @@ CATEGORY_CONDITION_SCHEMAS: dict[str, list[dict[str, Any]]] = {
 }
 
 DEFAULT_CONDITION_SCHEMA: list[dict[str, Any]] = [_F_VIN, _F_ILOAD_OPT, _F_TAMB]
+
+# 按品类提供的典型工程假设工况（供前端“一键补全典型工况”使用，标注为假设值待工程师核对）
+TYPICAL_CONDITIONS_BY_CATEGORY: dict[str, dict[str, Any]] = {
+    "DC-DC-Adj": {"design_vin_max": 12.0, "vout_target": 5.0, "iload_a": 1.0, "rtop_kohm": 30.9, "rbot_kohm": 10.0, "en_net": "FLOAT", "tamb_c": 55},
+    "DC-DC-SOT23": {"design_vin_max": 12.0, "vout_target": 3.3, "iload_a": 0.6, "rtop_kohm": 30.9, "rbot_kohm": 10.0, "en_net": "GPIO", "tamb_c": 55},
+    "DC-DC-Fixed": {"design_vin_max": 24.0, "vout_target": 5.0, "iload_a": 1.5, "en_net": "GND", "tamb_c": 55},
+    "LDO": {"design_vin_max": 5.0, "vout_target": 3.3, "iload_a": 0.3, "cout_type": "MLCC", "tamb_c": 55},
+    "OpAmp": {"design_vin_max": 12.0, "iload_a": 0.02, "tamb_c": 55},
+    "Interface": {"design_vin_max": 5.0, "mcu_io_v": "3.3", "tamb_c": 55},
+    "MCU": {"design_vin_max": 3.3, "mcu_io_v": "3.3", "tamb_c": 55},
+    "USB-UART": {"design_vin_max": 5.0, "mcu_io_v": "3.3", "tamb_c": 55},
+    "MOSFET": {"design_vin_max": 12.0, "iload_a": 1.0, "tamb_c": 55},
+    "General-IC": {"design_vin_max": 5.0, "iload_a": 0.1, "tamb_c": 55},
+}
 
 
 def get_schema_for_category(category: str | None) -> list[dict[str, Any]]:
@@ -584,7 +600,12 @@ def build_bench_test_checklist(
 # ==================== 4. Step 1 入口 B：BOM / 原理图粗筛预填 ====================
 
 _PASSIVE_DESIGNATOR_RE = re.compile(
-    r"^(?:R|RN|RP|RV|RT|C|CP|CE|L|FB|BEAD|J|P|CN|CON|D|LED|TVS|ZD|ESD|TP|SW|S|K|F|FU|X|Y|XTAL|B|BT|H|MH|FID|NT)\d*$",
+    r"^(?:R|RN|RP|RV|RT|C|CP|CE|L|FB|BEAD|J|P|CN|CON|DC|D|LED|TVS|ZD|ESD|TP|SW|S|K|F|FU|X|Y|XTAL|B|BT|BUZ|BZ|H|MH|FID|NT)\d*$",
+    re.IGNORECASE,
+)
+
+_VALUE_AS_DESIGNATOR_RE = re.compile(
+    r"^\d+(?:\.\d+)?\s*(?:pF|nF|uF|µF|p|n|k|kΩ|M|MΩ|Ω|R|uH|mH|nH)$",
     re.IGNORECASE,
 )
 
@@ -592,13 +613,40 @@ _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
 _BOM_EXTS = {".csv", ".xlsx"}
 
 
+_PASSIVE_SMD_PKG_RE = re.compile(r"^(?:R|C|L)?(?:0201|0402|0603|0805|1206|1210|2010|2512)$", re.IGNORECASE)
+_PASSIVE_SPEC_RE = re.compile(
+    r"(?:贴片电阻|贴片电容|瓷片电容|电解电容|钽电容|贴片电感|磁珠|排阻|晶振|接插件|排针|排母|按键|拨码开关|蜂鸣器|电源插座|OLED模块|LCD模块|"
+    r"\bresistor\b|\bcapacitor\b|\bmlcc\b|\binductor\b|\bferrite\s+bead\b|\bcrystal\b|\bheader\b|\bconnector\b|\bbuzzer\b|\btest\s*point\b|"
+    r"^\d+(?:\.\d+)?\s*(?:pF|nF|uF|µF|kΩ|MΩ|Ω|kR|R|nH|uH|µH|mH)$)",
+    re.IGNORECASE,
+)
+
+
 def is_passive_designator(designator: str) -> bool:
     d = (designator or "").strip()
     if not d:
         return False
-    # 处理如 "R1, R2" 或 "C10_1"
     first_token = re.split(r"[\s,;/_\-]+", d)[0]
+    if _VALUE_AS_DESIGNATOR_RE.match(first_token):
+        return True
     return bool(_PASSIVE_DESIGNATOR_RE.match(first_token))
+
+
+def is_passive_by_spec(mpn: str, package: str, comment: str) -> bool:
+    m = (mpn or "").strip()
+    p = (package or "").strip()
+    c = (comment or "").strip()
+    pu = p.upper()
+    mu = m.upper()
+    if _PASSIVE_SPEC_RE.search(m) or _PASSIVE_SPEC_RE.search(c):
+        return True
+    if any(k in pu for k in ("BUZ-", "DC-IN", "OLED", "LCD", "HDR-", "CONN")):
+        return True
+    if re.match(r"^(?:BLM\d|FCC0\d|GRM\d|RC0\d|CL\d{2}[A-Z]|DC005)", mu):
+        return True
+    if _PASSIVE_SMD_PKG_RE.match(p) and (re.match(r"^(?:RC|CR|CL|GRM|CC|VJ|ERJ|BLM|FCC)\d{2,4}", m, re.IGNORECASE) or p[0:1].upper() in ("R", "C", "L")):
+        return True
+    return False
 
 
 def _match_component_in_db(db: Session, mpn: str) -> Component | None:
@@ -614,24 +662,42 @@ def _build_prefilled_item(
     raw_subcircuit: dict[str, Any],
     source_tag: str,
     field_confidences: dict[str, str] | None = None,
+    lcsc_code: str = "",
+    inferred_fields: list[str] | None = None,
+    enable_live_lookup: bool = True,
+    preloaded_live_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     comp = _match_component_in_db(db, mpn)
-    matched_category = comp.category if comp else None
+    live_info: dict[str, Any] | None = preloaded_live_info
+    if comp is None and live_info is None and enable_live_lookup:
+        live_info = lookup_live_component(mpn, lcsc_code=lcsc_code, package=package)
+
+    matched_category = comp.category if comp else (live_info.get("category") if live_info else None)
     schema = get_schema_for_category(matched_category)
-    conf_map = field_confidences or {}
+    conf_map = dict(field_confidences or {})
+    inferred_set = set(inferred_fields or [])
+
+    # 若库外芯片在立创查到固定输出电压且 BOM 未显式填写 vout_target，保守预填并标 medium
+    merged_sub = dict(raw_subcircuit)
+    if live_info and merged_sub.get("vout_target") in (None, ""):
+        live_vout = (live_info.get("params") or {}).get("vout")
+        if isinstance(live_vout, (int, float)):
+            merged_sub["vout_target"] = live_vout
+            inferred_set.add("vout_target")
 
     prefilled: dict[str, dict[str, Any]] = {}
     missing_required: list[str] = []
 
     for f in schema:
         key = f["key"]
-        val = raw_subcircuit.get(key)
+        val = merged_sub.get(key)
         has_val = val is not None and str(val).strip() != ""
         if has_val:
+            is_inf = key in inferred_set
             prefilled[key] = {
                 "value": val,
-                "source": source_tag,
-                "confidence": conf_map.get(key, "high" if source_tag == "bom_csv" else "medium"),
+                "source": "bom_desc_inferred" if is_inf else source_tag,
+                "confidence": "medium" if is_inf else conf_map.get(key, "high" if source_tag == "bom_csv" else "medium"),
             }
         else:
             if f["required"]:
@@ -654,17 +720,29 @@ def _build_prefilled_item(
                     "confidence": "low",
                 }
 
+    catalog_source = "local_verified" if comp is not None else ("live_lcsc" if live_info is not None else "unknown")
+    resolved_mpn = comp.mpn if comp else (live_info["mpn"] if live_info else mpn)
+    resolved_pkg = package or (comp.package if comp else (live_info.get("package", "") if live_info else ""))
+
     return {
         "designator": designator or "U1",
-        "mpn": comp.mpn if comp else mpn,
+        "mpn": resolved_mpn,
         "raw_mpn": mpn,
+        "lcsc_code": lcsc_code or (live_info.get("lcsc_code", "") if live_info else ""),
+        "manufacturer": comp.manufacturer if comp else (live_info.get("manufacturer", "") if live_info else ""),
         "matched_in_db": comp is not None,
+        "matched_live": live_info is not None,
+        "catalog_source": catalog_source,
+        "live_pdf_url": live_info.get("pdf_url", "") if live_info else "",
+        "live_lcsc_url": live_info.get("lcsc_url", "") if live_info else "",
+        "live_unit_price_cny": live_info.get("unit_price_cny") if live_info else None,
         "matched_category": matched_category,
-        "package": package or (comp.package if comp else ""),
+        "package": resolved_pkg,
         "quantity": max(1, int(quantity or 1)),
-        "selected_by_default": comp is not None,
+        "selected_by_default": comp is not None or live_info is not None,
         "prefilled_subcircuit": prefilled,
         "missing_required_fields": missing_required,
+        "typical_defaults": TYPICAL_CONDITIONS_BY_CATEGORY.get(matched_category or "General-IC", TYPICAL_CONDITIONS_BY_CATEGORY["General-IC"]),
         "condition_schema": schema,
     }
 
@@ -676,16 +754,45 @@ def prescreen_bom_items(
 ) -> dict[str, Any]:
     detected: list[dict[str, Any]] = []
     filtered_designators: list[str] = []
+    live_hits = 0
 
+    # 先筛选需要在线识别的库外候选行，并发预热立创实时库（3~4x 提速）
+    active_rows: list[tuple[dict[str, Any], Component | None]] = []
+    to_prefetch: list[tuple[int, str, str, str]] = []
     for item in parsed_items:
         mpn = str(item.get("mpn") or "").strip()
         designator = str(item.get("designator") or "").strip()
+        pkg = str(item.get("package") or "").strip()
+        comment = str(item.get("comment") or "").strip()
         comp = _match_component_in_db(db, mpn)
 
-        # 自动过滤非 IC 无源器件，除非明确命中芯片库 MPN
-        if comp is None and is_passive_designator(designator):
-            filtered_designators.append(designator)
+        # 自动过滤非 IC 无源器件（位号规则 + 封装/描述无源特征），除非明确命中芯片库 MPN
+        if comp is None and (is_passive_designator(designator) or is_passive_by_spec(mpn, pkg, comment)):
+            filtered_designators.append(designator or mpn)
             continue
+
+        row_idx = len(active_rows)
+        active_rows.append((item, comp))
+        if comp is None and prescreen_mode != "demo_bom":
+            to_prefetch.append((row_idx, mpn, str(item.get("lcsc_code") or ""), pkg))
+
+    prefetched_live: dict[int, dict[str, Any] | None] = {}
+    if to_prefetch:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            fut_map = {
+                pool.submit(lookup_live_component, mpn, lcsc, pkg): r_idx
+                for (r_idx, mpn, lcsc, pkg) in to_prefetch
+            }
+            for fut, r_idx in fut_map.items():
+                try:
+                    prefetched_live[r_idx] = fut.result()
+                except Exception:
+                    prefetched_live[r_idx] = None
+
+    for r_idx, (item, _comp) in enumerate(active_rows):
+        mpn = str(item.get("mpn") or "").strip()
+        designator = str(item.get("designator") or "").strip()
+        pkg = str(item.get("package") or "").strip()
 
         raw_sub = {
             "design_vin_max": item.get("design_vin_max"),
@@ -699,27 +806,38 @@ def prescreen_bom_items(
             "en_net": item.get("en_net") or None,
             "mcu_io_v": item.get("mcu_io_v"),
         }
-        detected.append(
-            _build_prefilled_item(
-                db=db,
-                designator=designator,
-                mpn=mpn,
-                package=str(item.get("package") or ""),
-                quantity=int(item.get("quantity") or 1),
-                raw_subcircuit=raw_sub,
-                source_tag="bom_csv",
-            )
+        built = _build_prefilled_item(
+            db=db,
+            designator=designator,
+            mpn=mpn,
+            package=pkg,
+            quantity=int(item.get("quantity") or 1),
+            raw_subcircuit=raw_sub,
+            source_tag="bom_csv",
+            lcsc_code=str(item.get("lcsc_code") or ""),
+            inferred_fields=list(item.get("inferred_fields") or []),
+            enable_live_lookup=(prescreen_mode != "demo_bom"),
+            preloaded_live_info=prefetched_live.get(r_idx),
         )
+        # 第二层过滤：若立创官方分类确认为无源/接插/蜂鸣器/机械件，自动过滤不进 IC 列表
+        if not built.get("matched_in_db") and built.get("matched_category") == "Non-IC-Passive":
+            filtered_designators.append(designator or mpn)
+            continue
+        if built.get("matched_live"):
+            live_hits += 1
+        detected.append(built)
 
+    live_hint = f"，其中 {live_hits} 颗库外型号已通过立创实时库自动识别品类与参考规格" if live_hits else ""
     return {
         "prescreen_mode": prescreen_mode,
         "total_rows_scanned": len(parsed_items),
         "filtered_passive_count": len(filtered_designators),
         "filtered_designators": filtered_designators[:50],
+        "live_matched_count": live_hits,
         "detected_items": detected,
         "message": (
             f"已扫描 {len(parsed_items)} 行 BOM，自动过滤 {len(filtered_designators)} 颗无源/接插件，"
-            f"识别 {len(detected)} 颗待确认 IC（请核对标注为 missing/low 的工况参数后进入确定性预审）。"
+            f"识别 {len(detected)} 颗待确认 IC{live_hint}（请核对缺失或假设工况后进入预审）。"
         ),
     }
 
@@ -877,6 +995,8 @@ def prescreen_schematic_bytes(
         return {
             "prescreen_mode": "maas_error_fallback",
             "filename": filename,
+            "pdf_page_scanned": pdf_page_scanned,
+            "pdf_total_pages": pdf_total_pages,
             "detected_items": [],
             "message": f"MaaS 视觉模型调用失败（{type(exc).__name__}），请改用单颗精准选型或上传 BOM 文件。",
         }

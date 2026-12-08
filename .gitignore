@@ -22,6 +22,8 @@ keys/
 data/*.db
 data/*.db-*
 data/uploads/
+data/demo_boms/
+data/live_catalog_cache.json
 *.log
 
 # Frontend Node Dependencies

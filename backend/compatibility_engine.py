@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import csv
 import io
 import json
 import math
 import re
+import threading
 import time
 import zipfile
 from typing import Any
@@ -18,6 +20,7 @@ from backend.ca_zdsa_engine import RULE_ENGINE_VERSION, run_ca_zdsa_verification
 from backend.cache import cache, compute_digest, make_pair_cache_key
 from backend.config import settings
 from backend.database import BomAudit, Component
+from backend.live_catalog import lookup_live_component, search_live_domestic_candidates
 from backend.workflow_engine import (
     build_bench_test_checklist,
     evaluate_package_match,
@@ -168,11 +171,138 @@ def parse_quantity(raw: str, errors: list[str]) -> int:
         return 1
 
 
+_BOM_HEADER_TOKENS: set[str] = {
+    "mpn",
+    "manufacturer part",
+    "manufacturer part number",
+    "mfr part",
+    "part number",
+    "p/n",
+    "pn",
+    "型号",
+    "器件型号",
+    "规格型号",
+    "物料型号",
+    "原厂型号",
+    "designator",
+    "reference",
+    "ref",
+    "refdes",
+    "位号",
+    "元件位号",
+    "package",
+    "footprint",
+    "封装",
+    "封装规格",
+    "quantity",
+    "qty",
+    "数量",
+    "用量",
+    "lcsc",
+    "lcsc part",
+    "supplier part",
+    "jlcpcb part",
+    "立创编号",
+    "立创商城编号",
+    "商品编号",
+    "comment",
+    "value",
+    "description",
+    "器件名称",
+}
+
+_LCSC_CODE_RE = re.compile(r"\b(C\d{4,9})\b", re.IGNORECASE)
+
+
+def _decode_csv_bytes(content: bytes) -> str:
+    for enc in ("utf-8-sig", "gb18030"):
+        try:
+            return content.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return content.decode("utf-8-sig", errors="replace")
+
+
+def _detect_header_index(raw_rows: list[list[Any]]) -> int:
+    best_idx = 0
+    best_score = -1
+    for idx, row in enumerate(raw_rows[:20]):
+        score = 0
+        non_empty = 0
+        for cell in row:
+            s = str(cell or "").strip().lower()
+            if not s:
+                continue
+            non_empty += 1
+            if s in _BOM_HEADER_TOKENS or any(tok in s for tok in ("mpn", "designator", "footprint", "package", "lcsc", "位号", "型号", "封装", "数量", "立创")):
+                score += 2
+        if non_empty >= 2 and score > best_score:
+            best_score = score
+            best_idx = idx
+    return best_idx if best_score > 0 else 0
+
+
+def _infer_subcircuit_from_text(text: str) -> dict[str, float]:
+    """从 Comment / Description 文本中保守抽取隐含工况（如 '24V转5V 2A'、'12V to 3.3V'）"""
+    if not text:
+        return {}
+    s = str(text)
+    inferred: dict[str, float] = {}
+
+    # 匹配 "24V转5V" / "12V to 3.3V" / "5V->3.3V"
+    m_conv = re.search(
+        r"(\d+(?:\.\d+)?)\s*V\s*(?:转|to|->|=>|→)\s*(\d+(?:\.\d+)?)\s*V",
+        s,
+        re.IGNORECASE,
+    )
+    if m_conv:
+        try:
+            vin = float(m_conv.group(1))
+            vout = float(m_conv.group(2))
+            if 0.5 <= vin <= 100.0:
+                inferred["design_vin_max"] = vin
+            if 0.3 <= vout <= 60.0:
+                inferred["vout_target"] = vout
+        except ValueError:
+            pass
+    else:
+        m_vin = re.search(r"(?:vin|输入|供电)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*V", s, re.IGNORECASE)
+        if m_vin:
+            try:
+                vin = float(m_vin.group(1))
+                if 0.5 <= vin <= 100.0:
+                    inferred["design_vin_max"] = vin
+            except ValueError:
+                pass
+        m_vout = re.search(r"(?:vout|输出)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*V", s, re.IGNORECASE)
+        if m_vout:
+            try:
+                vout = float(m_vout.group(1))
+                if 0.3 <= vout <= 60.0:
+                    inferred["vout_target"] = vout
+            except ValueError:
+                pass
+
+    m_i = re.search(r"(?:iload|负载|输出电流|电流)?\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(mA|A)\b", s, re.IGNORECASE)
+    if m_i:
+        try:
+            val = float(m_i.group(1))
+            unit = m_i.group(2).lower()
+            if unit == "ma":
+                val = round(val / 1000.0, 4)
+            if 0.001 <= val <= 50.0:
+                inferred["iload_a"] = val
+        except ValueError:
+            pass
+
+    return inferred
+
+
 def parse_bom_bytes(content: bytes, filename: str) -> list[dict[str, Any]]:
     if len(content) > settings.MAX_BOM_BYTES:
         raise ValueError(f"BOM 文件体积超过限制（最大 {round(settings.MAX_BOM_BYTES / (1024 * 1024), 1)} MB）")
 
-    rows: list[dict[str, Any]] = []
+    raw_rows: list[list[Any]] = []
     if filename.lower().endswith(".xlsx"):
         # 防 Zip Bomb：先检查 XLSX 压缩包内总解压体积
         try:
@@ -188,49 +318,110 @@ def parse_bom_bytes(content: bytes, filename: str) -> list[dict[str, Any]]:
         wb = openpyxl.load_workbook(io.BytesIO(content), read_only=True, data_only=True)
         try:
             ws = wb.active
-            row_iter = ws.iter_rows(max_row=settings.MAX_BOM_ROWS + 2, max_col=settings.MAX_BOM_COLS, values_only=True)
-            header_row = next(row_iter, None)
-            if not header_row:
-                return []
-            headers = [str(h).strip() if h is not None else f"col_{i}" for i, h in enumerate(header_row)]
-            for r_idx, r in enumerate(row_iter, start=1):
-                if r_idx > settings.MAX_BOM_ROWS:
+            for r_idx, r in enumerate(ws.iter_rows(max_row=settings.MAX_BOM_ROWS + 25, max_col=settings.MAX_BOM_COLS, values_only=True), start=1):
+                if r_idx > settings.MAX_BOM_ROWS + 22:
                     raise ValueError(f"BOM 行数超过最大限制 ({settings.MAX_BOM_ROWS} 行)")
                 if not any(v is not None and str(v).strip() for v in r):
                     continue
-                rows.append(dict(zip(headers, r)))
+                raw_rows.append(list(r))
         finally:
             wb.close()
     else:
-        text = content.decode("utf-8-sig", errors="replace")
-        reader = csv.DictReader(io.StringIO(text))
+        text = _decode_csv_bytes(content)
+        reader = csv.reader(io.StringIO(text))
         for r_idx, r in enumerate(reader, start=1):
-            if r_idx > settings.MAX_BOM_ROWS:
+            if r_idx > settings.MAX_BOM_ROWS + 22:
                 raise ValueError(f"BOM 行数超过最大限制 ({settings.MAX_BOM_ROWS} 行)")
-            rows.append(r)
+            if not any(str(v).strip() for v in r):
+                continue
+            raw_rows.append(list(r))
+
+    if not raw_rows:
+        return []
+
+    header_idx = _detect_header_index(raw_rows)
+    header_row = raw_rows[header_idx]
+    headers = [str(h).strip() if h is not None and str(h).strip() else f"col_{i}" for i, h in enumerate(header_row)]
+
+    data_rows = raw_rows[header_idx + 1 :]
+    if len(data_rows) > settings.MAX_BOM_ROWS:
+        raise ValueError(f"BOM 行数超过最大限制 ({settings.MAX_BOM_ROWS} 行)")
+
+    rows: list[dict[str, Any]] = [dict(zip(headers, r)) for r in data_rows]
 
     parsed_items: list[dict[str, Any]] = []
     for idx, row in enumerate(rows, start=1):
-        mpn = _pick_col(row, ["mpn", "manufacturer part", "part number", "型号", "器件型号", "value"])
+        lcsc_raw = _pick_col(
+            row,
+            ["lcsc", "lcsc part", "lcsc part #", "supplier part", "jlcpcb part", "立创编号", "立创商城编号", "商品编号", "c_code"],
+            "",
+        )
+        m_lcsc = _LCSC_CODE_RE.search(lcsc_raw)
+        lcsc_code = m_lcsc.group(1).upper() if m_lcsc else ""
+
+        mpn = _pick_col(
+            row,
+            [
+                "mpn",
+                "manufacturer part",
+                "manufacturer part number",
+                "mfr part",
+                "part number",
+                "p/n",
+                "pn",
+                "型号",
+                "器件型号",
+                "规格型号",
+                "物料型号",
+                "原厂型号",
+                "value",
+                "comment",
+                "器件名称",
+            ],
+            "",
+        )
+        if not mpn and lcsc_code:
+            mpn = lcsc_code
         if not mpn:
             continue
+
         row_errors: list[str] = []
-        designator = _pick_col(row, ["designator", "reference", "位号", "ref"], f"U{idx}")
-        package = _pick_col(row, ["package", "footprint", "封装"], "")
-        comment = _pick_col(row, ["comment", "description", "备注", "说明"], "")
-        qty = parse_quantity(_pick_col(row, ["quantity", "qty", "数量"], "1"), row_errors)
+        designator = _pick_col(row, ["designator", "reference", "ref", "refdes", "位号", "元件位号", "元件标号"], f"U{idx}")
+        package = _pick_col(row, ["package", "footprint", "case", "封装", "封装规格", "封装形式"], "")
+        manufacturer = _pick_col(row, ["manufacturer", "brand", "mfr", "厂商", "品牌", "制造商"], "")
+        comment = _pick_col(row, ["comment", "description", "desc", "spec", "规格", "描述", "备注", "说明", "物料描述"], "")
+        qty = parse_quantity(_pick_col(row, ["quantity", "qty", "count", "数量", "用量", "单板用量"], "1"), row_errors)
+
+        vin = parse_unit_float(_pick_col(row, ["design_vin_max", "vin_max", "工作电压", "supply_voltage"]), "voltage", "Design_Vin_Max", row_errors)
+        vout = parse_unit_float(_pick_col(row, ["vout_target", "输出电压", "target_vout"]), "voltage", "Vout_Target", row_errors)
+        iload = parse_unit_float(_pick_col(row, ["iload_a", "负载电流", "load_current"]), "current", "Iload_A", row_errors)
+
+        # 若 BOM 未提供显式工况列，尝试从 Comment/描述中保守抽取隐含工况
+        inferred_fields: list[str] = []
+        inferred = _infer_subcircuit_from_text(comment)
+        if vin is None and "design_vin_max" in inferred:
+            vin = inferred["design_vin_max"]
+            inferred_fields.append("design_vin_max")
+        if vout is None and "vout_target" in inferred:
+            vout = inferred["vout_target"]
+            inferred_fields.append("vout_target")
+        if iload is None and "iload_a" in inferred:
+            iload = inferred["iload_a"]
+            inferred_fields.append("iload_a")
 
         parsed_items.append(
             {
-                "row_number": idx + 1,
+                "row_number": header_idx + idx + 1,
                 "designator": designator,
                 "mpn": mpn,
+                "lcsc_code": lcsc_code,
+                "manufacturer": manufacturer,
                 "package": package,
                 "quantity": qty,
                 "comment": comment,
-                "design_vin_max": parse_unit_float(_pick_col(row, ["design_vin_max", "vin_max", "工作电压", "supply_voltage"]), "voltage", "Design_Vin_Max", row_errors),
-                "vout_target": parse_unit_float(_pick_col(row, ["vout_target", "输出电压", "target_vout"]), "voltage", "Vout_Target", row_errors),
-                "iload_a": parse_unit_float(_pick_col(row, ["iload_a", "负载电流", "load_current"]), "current", "Iload_A", row_errors),
+                "design_vin_max": vin,
+                "vout_target": vout,
+                "iload_a": iload,
                 "tamb_c": parse_unit_float(_pick_col(row, ["tamb_c", "环境温度", "ambient_temp"]), "temp", "Tamb_C", row_errors),
                 "rtop_kohm": parse_unit_float(_pick_col(row, ["rtop_kohm", "反馈上电阻", "r_top"]), "resistance_kohm", "Rtop_kohm", row_errors),
                 "rbot_kohm": parse_unit_float(_pick_col(row, ["rbot_kohm", "反馈下电阻", "r_bot"]), "resistance_kohm", "Rbot_kohm", row_errors),
@@ -238,6 +429,7 @@ def parse_bom_bytes(content: bytes, filename: str) -> list[dict[str, Any]]:
                 "cout_type": _pick_col(row, ["cout_type", "输出电容类型", "cap_type"]),
                 "en_net": _pick_col(row, ["en_net", "使能网络", "enable_net"]),
                 "mcu_io_v": parse_unit_float(_pick_col(row, ["mcu_io_v", "控制电平", "io_voltage"]), "voltage", "MCU_IO_V", row_errors),
+                "inferred_fields": inferred_fields,
                 "input_errors": row_errors,
             }
         )
@@ -289,7 +481,7 @@ def _component_fingerprint(comp: Component) -> str:
 
 
 def _call_maas_engineering_advice(orig_mpn: str, cand_mpn: str, status: str, issues: list[str], eco_patches: list[dict[str, Any]]) -> str | None:
-    if not settings.maas_enabled or (not issues and not eco_patches):
+    if not settings.maas_enabled or not settings.MAAS_ADVICE_ENABLED or (not issues and not eco_patches):
         return None
     try:
         eco_str = "；".join(f"{p['target']}: {p['action']}" for p in eco_patches)
@@ -632,6 +824,265 @@ def evaluate_pair(
     return dict(result)
 
 
+def _build_live_evaluation(
+    live_orig: dict[str, Any],
+    live_cand: dict[str, Any],
+    bom_item: dict[str, Any],
+    norm_pkg_pref: dict[str, Any],
+) -> dict[str, Any]:
+    """为库外芯片 + 在线召回国产候选构建同构预审结果（物理硬限超标即 RED，未超标诚实标 REVIEW_REQUIRED 待手册核验）"""
+    orig_p = live_orig.get("params") or {}
+    cand_p = live_cand.get("params") or {}
+    vin_req = bom_item.get("design_vin_max")
+    vout_req = bom_item.get("vout_target")
+    iload_req = bom_item.get("iload_a")
+
+    issues: list[str] = []
+    subcircuit_checks: list[dict[str, Any]] = []
+    hard_red = False
+
+    # 1. 输入耐压初筛
+    cand_vin = cand_p.get("vin_max")
+    if isinstance(vin_req, (int, float)) and isinstance(cand_vin, (int, float)):
+        if cand_vin < vin_req:
+            hard_red = True
+            msg = f"输入电压 {vin_req:g}V 超过候选标称上限 {cand_vin:g}V"
+            issues.append(msg)
+            subcircuit_checks.append(
+                {
+                    "rule_id": "R_LIVE_VIN_SOA",
+                    "dimension": "在线参数 · 输入耐压 SOA",
+                    "formula": f"Vin_cand({cand_vin:g}V) ≥ Vin_req({vin_req:g}V)",
+                    "result": msg,
+                    "status": "RED",
+                    "detail": msg,
+                }
+            )
+        else:
+            msg = f"标称耐压 {cand_vin:g}V ≥ 工况 {vin_req:g}V"
+            subcircuit_checks.append(
+                {
+                    "rule_id": "R_LIVE_VIN_SOA",
+                    "dimension": "在线参数 · 输入耐压 SOA",
+                    "formula": f"Vin_cand({cand_vin:g}V) ≥ Vin_req({vin_req:g}V)",
+                    "result": msg,
+                    "status": "GREEN",
+                    "detail": f"{msg}（仍须在手册复核绝对极限与推荐上限）",
+                }
+            )
+
+    # 2. 负载电流初筛
+    cand_iout = cand_p.get("iout_max")
+    if isinstance(iload_req, (int, float)) and isinstance(cand_iout, (int, float)):
+        if cand_iout < iload_req:
+            hard_red = True
+            msg = f"负载电流 {iload_req:g}A 超过候选最大输出电流 {cand_iout:g}A"
+            issues.append(msg)
+            subcircuit_checks.append(
+                {
+                    "rule_id": "R_LIVE_IOUT_SOA",
+                    "dimension": "在线参数 · 负载电流包络",
+                    "formula": f"Iout_cand({cand_iout:g}A) ≥ Iload({iload_req:g}A)",
+                    "result": msg,
+                    "status": "RED",
+                    "detail": msg,
+                }
+            )
+        else:
+            msg = f"最大电流 {cand_iout:g}A ≥ 工况 {iload_req:g}A"
+            subcircuit_checks.append(
+                {
+                    "rule_id": "R_LIVE_IOUT_SOA",
+                    "dimension": "在线参数 · 负载电流包络",
+                    "formula": f"Iout_cand({cand_iout:g}A) ≥ Iload({iload_req:g}A)",
+                    "result": msg,
+                    "status": "GREEN",
+                    "detail": msg,
+                }
+            )
+
+    # 3. 固定输出电压初筛
+    cand_vout = cand_p.get("vout")
+    if live_orig.get("category") in ("LDO", "DC-DC-Fixed") and isinstance(vout_req, (int, float)) and isinstance(cand_vout, (int, float)):
+        if abs(cand_vout - vout_req) / max(vout_req, 0.1) > 0.05:
+            hard_red = True
+            msg = f"候选固定输出 {cand_vout:g}V 与目标输出 {vout_req:g}V 不匹配"
+            issues.append(msg)
+            subcircuit_checks.append(
+                {
+                    "rule_id": "R_LIVE_VOUT_MATCH",
+                    "dimension": "在线参数 · 固定输出电压",
+                    "formula": f"Vout_cand({cand_vout:g}V) ≈ Vout_req({vout_req:g}V)",
+                    "result": msg,
+                    "status": "RED",
+                    "detail": msg,
+                }
+            )
+        else:
+            msg = f"输出电压 {cand_vout:g}V 匹配目标 {vout_req:g}V"
+            subcircuit_checks.append(
+                {
+                    "rule_id": "R_LIVE_VOUT_MATCH",
+                    "dimension": "在线参数 · 固定输出电压",
+                    "formula": f"Vout_cand({cand_vout:g}V) ≈ Vout_req({vout_req:g}V)",
+                    "result": msg,
+                    "status": "GREEN",
+                    "detail": msg,
+                }
+            )
+
+    # 4. 诚实声明：在线召回尚未完成逐引脚 PDF 核验
+    subcircuit_checks.append(
+        {
+            "rule_id": "R_LIVE_PINOUT_PENDING",
+            "dimension": "引脚与热阻 · 待手册核验",
+            "formula": "Pin-to-Pin & RθJA 需原厂/国产 PDF 复核",
+            "result": "在线实时库已召回同品类国产在售料与公开参数，尚未完成 PDF 全引脚核对，须核验官方 Datasheet 后采纳。",
+            "status": "YELLOW",
+            "detail": "点击右侧「国产候选 PDF / 原厂官方 PDF」核对引脚顺序与极限结温后即可采纳。",
+        }
+    )
+
+    pkg_match = evaluate_package_match(live_orig.get("package", ""), live_cand.get("package", ""), norm_pkg_pref)
+    same_pkg = bool(pkg_match.get("same_as_orig"))
+    if not same_pkg:
+        issues.append(f"封装由 {live_orig.get('package') or '未知'} 变为 {live_cand.get('package') or '未知'}，需确认焊盘兼容性")
+    if not hard_red:
+        issues.append("在线实时召回候选尚未完成 PDF 全引脚与热阻入库核验（待核验）")
+
+    severity = "RED" if hard_red else "REVIEW_REQUIRED"
+
+    orig_price = float(live_orig.get("unit_price_cny") or 0.0)
+    cand_price = float(live_cand.get("unit_price_cny") or 0.0)
+    saving_pct = round(((orig_price - cand_price) / orig_price) * 100.0, 1) if (orig_price > 0 and cand_price > 0) else 0.0
+
+    # 构建参数对比表（仅列真实提取到的参数）
+    param_meta = [
+        ("vin_max", "最大输入电压 Vin_max", "V"),
+        ("vout", "输出电压 Vout", "V"),
+        ("iout_max", "最大输出电流 Iout_max", "A"),
+        ("dropout_v", "压差 Vdropout", "V"),
+        ("fsw", "开关频率 fsw", "kHz"),
+        ("temp_min", "最低工作温度", "°C"),
+        ("temp_max", "最高工作温度", "°C"),
+    ]
+    param_comparisons: list[dict[str, Any]] = []
+    for pkey, plabel, unit in param_meta:
+        ov = orig_p.get(pkey)
+        cv = cand_p.get(pkey)
+        if ov is None and cv is None:
+            continue
+        pstatus = "GREEN"
+        if pkey == "vin_max" and isinstance(vin_req, (int, float)) and isinstance(cv, (int, float)) and cv < vin_req:
+            pstatus = "RED"
+        elif pkey == "iout_max" and isinstance(iload_req, (int, float)) and isinstance(cv, (int, float)) and cv < iload_req:
+            pstatus = "RED"
+        elif ov is None or cv is None:
+            pstatus = "YELLOW"
+        param_comparisons.append(
+            {
+                "param_key": pkey,
+                "param_label": plabel,
+                "rating_type": "CATALOG",
+                "status": pstatus,
+                "note": "立创官方公开参数初筛",
+                "orig": {
+                    "value": f"{ov:g}{unit}" if isinstance(ov, (int, float)) else "—",
+                    "page": 1,
+                    "snippet": f"立创官方规格书 ({live_orig.get('lcsc_code', '')})",
+                    "keyword": "",
+                    "pdf": "",
+                },
+                "cand": {
+                    "value": f"{cv:g}{unit}" if isinstance(cv, (int, float)) else "—",
+                    "page": 1,
+                    "snippet": f"立创官方规格书 ({live_cand.get('lcsc_code', '')})",
+                    "keyword": "",
+                    "pdf": "",
+                },
+            }
+        )
+
+    base_score = 0.0 if hard_red else (72.0 if same_pkg else 58.0)
+    if not hard_red and saving_pct > 0:
+        base_score = min(84.0, base_score + min(saving_pct * 0.15, 10.0))
+
+    if hard_red:
+        advice = f"【在线参数红灯硬阻断】违背工况硬约束，不可替代！原因：{'；'.join(issues)}。"
+    else:
+        stock_txt = f"库存 {live_cand.get('stock', 0):,}" if live_cand.get("stock") is not None else ""
+        price_txt = f"参考单价 ¥{cand_price:.3f}（较原厂 ¥{orig_price:.3f} {('降本 ' + str(saving_pct) + '%') if saving_pct > 0 else '价差 ' + str(saving_pct) + '%'}）" if (orig_price > 0 and cand_price > 0) else ""
+        advice = (
+            f"【在线实时召回 · 待手册核验】已从立创实时库匹配国产在售料 {live_cand['mpn']}（{live_cand['manufacturer']}，{live_cand.get('lcsc_code', '')}，{stock_txt}）。"
+            f"{price_txt}。基础电参数已初筛通过，点击右侧官方 Datasheet 核对引脚与热阻后即可一键入库升级为确定性预审。"
+        )
+
+    return {
+        "rule_version": RULE_ENGINE_VERSION,
+        "catalog_source": "live_lcsc",
+        "orig_mpn": live_orig["mpn"],
+        "orig_manufacturer": live_orig["manufacturer"],
+        "orig_package": live_orig.get("package", ""),
+        "orig_price_cny": orig_price,
+        "orig_pdf": "",
+        "orig_pdf_url": live_orig.get("pdf_url", ""),
+        "orig_lcsc_code": live_orig.get("lcsc_code", ""),
+        "orig_lcsc_url": live_orig.get("lcsc_url", ""),
+        "cand_mpn": live_cand["mpn"],
+        "cand_manufacturer": live_cand["manufacturer"],
+        "cand_package": live_cand.get("package", ""),
+        "cand_price_cny": cand_price,
+        "cand_pdf": "",
+        "cand_pdf_url": live_cand.get("pdf_url", ""),
+        "cand_lcsc_code": live_cand.get("lcsc_code", ""),
+        "cand_lcsc_url": live_cand.get("lcsc_url", ""),
+        "cand_stock": int(live_cand.get("stock") or 0),
+        "cand_verification_status": "PROVISIONAL_LIVE",
+        "category": live_orig.get("category", "General-IC"),
+        "status": severity,
+        "pin_to_pin": False,
+        "partial_pinout": True,
+        "mod_level": 0 if same_pkg else 2,
+        "mod_code": "L0*" if same_pkg else "L2*",
+        "mod_desc": "在线同封装候选（待核对引脚）" if same_pkg else "在线跨封装候选（待核对引脚与焊盘）",
+        "can_adopt_zero_mod": False,
+        "can_adopt_max_saving": False,
+        "subcircuit_checks": subcircuit_checks,
+        "eco_patches": [],
+        "scores": {"zero_mod": round(base_score, 1), "max_saving": round(base_score, 1)},
+        "price_saving_pct": saving_pct,
+        "issues": issues,
+        "engineering_advice": advice,
+        "used_maas": False,
+        "param_comparisons": param_comparisons,
+        "pin_comparisons": [],
+        "package_match": pkg_match,
+        "verification_scope": {
+            "level": "LIVE_CATALOG_PROVISIONAL",
+            "label": "在线实时元器件库初筛（待拉取官方 PDF 核验引脚与极限热阻）",
+            "covered": ["立创实时在售料号与参考价", "封装匹配初筛", "公开标称耐压/电流/输出电压初筛"],
+            "not_covered": ["逐引脚 Pin-to-Pin 核验", "绝对最大极限与热阻结温计算", "SPICE 动态仿真与实板测试"],
+        },
+        "bench_test_checklist": [
+            {
+                "id": "LIVE-01",
+                "category": "手册引脚核验",
+                "priority": "HIGH",
+                "title": "核对原厂与国产候选官方 Datasheet 引脚定义与极限参数",
+                "reason": "该芯片来自立创实时元器件库初筛，尚未入本地核验库，量产替换前须核对引脚顺序、EN 极性与热阻 RθJA。",
+            },
+            {
+                "id": "LIVE-02",
+                "category": "实板验证",
+                "priority": "MEDIUM",
+                "title": "样机上电带载温升与瞬态纹波实测",
+                "reason": "确认替换器件在实际工况下的稳态温升与动态响应满足整机余量。",
+            },
+        ],
+        "cache_hit": False,
+    }
+
+
 def _rank_candidates(
     evaluations: list[dict[str, Any]],
     mode: str,
@@ -711,6 +1162,8 @@ def audit_bom(
     results: list[dict[str, Any]] = []
     input_errors_summary: list[dict[str, Any]] = []
     green_c = yellow_c = red_c = review_c = unmatched_c = adopted_c = 0
+    live_matched_c = 0
+    maas_recall_calls = 0
     eco_patch_total = 0
     cost_before = 0.0
     cost_after = 0.0
@@ -718,7 +1171,41 @@ def audit_bom(
     used_maas_any = False
     cache_hits_in_run = 0
 
-    for item in bom_items:
+    # 预先识别未命中本地 DB 的库外器件，并发预热立创实时库 + 国产候选召回（带 MaaS 预算线程锁）
+    prefetched_live_audit: dict[int, tuple[dict[str, Any] | None, list[dict[str, Any]], bool]] = {}
+    if settings.LIVE_CATALOG_ENABLED:
+        live_targets: list[tuple[int, str, str, str]] = []
+        for idx_i, it_i in enumerate(bom_items):
+            mq = it_i["mpn"].strip()
+            orig_i, amb_i = match_component_by_mpn(db, mq)
+            if orig_i is None and not amb_i:
+                live_targets.append((idx_i, mq, str(it_i.get("lcsc_code") or ""), str(it_i.get("package") or "")))
+
+        if live_targets:
+            maas_budget_lock = threading.Lock()
+            maas_reserved = [0]
+
+            def _prefetch_one(target: tuple[int, str, str, str]) -> tuple[int, dict[str, Any] | None, list[dict[str, Any]], bool]:
+                idx_t, mq_t, lcsc_t, pkg_t = target
+                l_orig = lookup_live_component(mq_t, lcsc_code=lcsc_t, package=pkg_t)
+                if not l_orig or l_orig.get("origin_type") == "domestic" or l_orig.get("category") == "Non-IC-Passive":
+                    return idx_t, l_orig, [], False
+                with maas_budget_lock:
+                    allow_m = maas_reserved[0] < settings.MAAS_MAX_RECALL_CALLS_PER_BOM
+                    if allow_m:
+                        maas_reserved[0] += 1
+                cands_t, spent_m = search_live_domestic_candidates(l_orig, max_candidates=4, allow_maas_recall=allow_m)
+                if allow_m and not spent_m:
+                    # 命中磁盘缓存未实际消耗 MaaS 额度，归还预算
+                    with maas_budget_lock:
+                        maas_reserved[0] = max(0, maas_reserved[0] - 1)
+                return idx_t, l_orig, cands_t, spent_m
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                for idx_r, l_o, l_c, s_m in pool.map(_prefetch_one, live_targets):
+                    prefetched_live_audit[idx_r] = (l_o, l_c, s_m)
+
+    for idx_item, item in enumerate(bom_items):
         row_errs = list(item.get("input_errors") or [])
         if row_errs:
             input_errors_summary.append(
@@ -748,6 +1235,128 @@ def audit_bom(
             continue
 
         if not orig:
+            # Tier 2：使用并发预热后的立创实时库结果完成库外芯片国产候选初筛
+            if idx_item in prefetched_live_audit:
+                live_orig, prefetched_cands, spent_maas = prefetched_live_audit[idx_item]
+            else:
+                live_orig = (
+                    lookup_live_component(
+                        mpn_query,
+                        lcsc_code=str(item.get("lcsc_code") or ""),
+                        package=str(item.get("package") or ""),
+                    )
+                    if settings.LIVE_CATALOG_ENABLED
+                    else None
+                )
+                prefetched_cands = []
+                spent_maas = False
+            if live_orig:
+                live_matched_c += 1
+                if live_orig.get("origin_type") == "domestic":
+                    green_c += 1
+                    results.append(
+                        {
+                            "bom_item": item,
+                            "matched": True,
+                            "catalog_source": "live_lcsc",
+                            "adopted": False,
+                            "best_status": "GREEN",
+                            "best_candidate": None,
+                            "all_candidates": [],
+                            "live_orig": live_orig,
+                            "note": (
+                                f"经立创实时库核对，{live_orig['mpn']}（{live_orig['manufacturer']}，{live_orig.get('lcsc_code', '')}）"
+                                f"本身已是国产芯片（库存 {live_orig.get('stock', 0):,}），无需再做国产替代。"
+                            ),
+                        }
+                    )
+                    continue
+
+                if live_orig.get("category") == "Non-IC-Passive":
+                    unmatched_c += 1
+                    results.append(
+                        {
+                            "bom_item": item,
+                            "matched": False,
+                            "catalog_source": "live_lcsc",
+                            "adopted": False,
+                            "best_status": "UNMATCHED",
+                            "best_candidate": None,
+                            "all_candidates": [],
+                            "live_orig": live_orig,
+                            "note": (
+                                f"经立创实时库核对，{live_orig['mpn']}（{live_orig.get('catalog_name') or '无源/非IC器件'}）"
+                                "属于无源或非核心芯片器件，不纳入国产 IC 替代预审。"
+                            ),
+                        }
+                    )
+                    continue
+
+                if idx_item in prefetched_live_audit:
+                    live_cands = prefetched_cands
+                else:
+                    allow_maas = maas_recall_calls < settings.MAAS_MAX_RECALL_CALLS_PER_BOM
+                    live_cands, spent_maas = search_live_domestic_candidates(
+                        live_orig, max_candidates=4, allow_maas_recall=allow_maas
+                    )
+                if spent_maas:
+                    maas_recall_calls += 1
+                    used_maas_any = True
+                raw_live_evals = [_build_live_evaluation(live_orig, lc, item, norm_pkg_pref) for lc in live_cands]
+                if has_pkg_pref and norm_pkg_pref["filter_mode"] == "hard_filter":
+                    live_evals = [ev for ev in raw_live_evals if (ev.get("package_match") or {}).get("matched")]
+                else:
+                    live_evals = raw_live_evals
+                live_evals = _rank_candidates(
+                    live_evals,
+                    norm_mode,
+                    mod_tolerance=norm_tol,
+                    apply_pkg_bonus=has_pkg_pref,
+                )
+                best_live = live_evals[0] if live_evals else None
+                if best_live:
+                    st_live = best_live["status"]
+                    if st_live == "RED":
+                        red_c += 1
+                    else:
+                        review_c += 1
+                    results.append(
+                        {
+                            "bom_item": item,
+                            "matched": True,
+                            "catalog_source": "live_lcsc",
+                            "adopted": False,
+                            "best_status": st_live,
+                            "best_candidate": best_live,
+                            "all_candidates": live_evals,
+                            "live_orig": live_orig,
+                            "note": (
+                                f"已通过立创实时库识别原厂 {live_orig['mpn']}（{live_orig['manufacturer']} / {live_orig['category']} / {live_orig['package']}），"
+                                f"召回 {len(live_evals)} 颗在售国产候选（待手册引脚核验后可一键入库升级为确定性预审）。"
+                            ),
+                        }
+                    )
+                    continue
+                else:
+                    review_c += 1
+                    results.append(
+                        {
+                            "bom_item": item,
+                            "matched": True,
+                            "catalog_source": "live_lcsc",
+                            "adopted": False,
+                            "best_status": "REVIEW_REQUIRED",
+                            "best_candidate": None,
+                            "all_candidates": [],
+                            "live_orig": live_orig,
+                            "note": (
+                                f"已通过立创实时库识别原厂 {live_orig['mpn']}（{live_orig['manufacturer']} / {live_orig['category']} / {live_orig['package']}），"
+                                "当前筛选条件下暂未召回同规在售国产料，建议放宽封装策略或上传原厂 PDF 手册入库核验。"
+                            ),
+                        }
+                    )
+                    continue
+
             unmatched_c += 1
             results.append(
                 {
@@ -757,7 +1366,7 @@ def audit_bom(
                     "best_status": "UNMATCHED",
                     "best_candidate": None,
                     "all_candidates": [],
-                    "note": "RDS 芯片库暂未收录该型号（未计入已核价 BOM 分母），可上传原厂 PDF 手册入库核验。",
+                    "note": "RDS 芯片库及在线实时库暂未收录该型号（未计入已核价 BOM 分母），可上传原厂 PDF 手册入库核验。",
                 }
             )
             continue
@@ -866,6 +1475,7 @@ def audit_bom(
         "review_count": review_c,
         "red_count": red_c,
         "unmatched_count": unmatched_c,
+        "live_matched_count": live_matched_c,
         "priced_items_count": priced_items_count,
         "priced_coverage_pct": priced_cov_pct,
         "eco_patch_total": eco_patch_total,

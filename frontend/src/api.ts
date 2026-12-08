@@ -77,6 +77,7 @@ export async function runConfirmedAudit(payload: {
   items: Array<{
     designator: string;
     mpn: string;
+    lcsc_code?: string;
     package: string;
     quantity: number;
     subcircuit: Record<string, string | number | null>;
