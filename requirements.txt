@@ -1,0 +1,11 @@
+# Pinned safe versions (Starlette 1.10.0 & python-multipart 0.0.34, immune to GHSA-2c2j-9gv5-cj73 & GHSA-7f5h-v6xp-fcq8)
+fastapi==0.165.0
+starlette==1.10.0
+uvicorn==0.55.0
+python-multipart==0.0.34
+sqlalchemy==2.1.9
+pymysql==1.2.4
+redis==8.2.0
+pymupdf==2.2
+openpyxl==3.1.5
+httpx==0.29.0

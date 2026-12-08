@@ -1,0 +1,30 @@
+# Python & Virtualenv
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Environment & Secrets (NEVER commit real credentials)
+.env
+.env.*
+!.env.example
+
+# Auto-Deploy / Terraform / SSH Keys
+.auto-deploy/
+*.tfstate
+*.tfstate.*
+tfplan
+*.pem
+*.key
+keys/
+
+# Local Runtime Data & Logs
+data/*.db
+data/*.db-*
+data/uploads/
+*.log
+
+# Frontend Node Dependencies
+node_modules/
+frontend/node_modules/
+*.tsbuildinfo

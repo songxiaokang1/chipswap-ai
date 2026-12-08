@@ -1,0 +1,424 @@
+from __future__ import annotations
+
+import base64
+import json
+import re
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pymupdf as fitz  # PyMuPDF
+from sqlalchemy.orm import Session
+
+from backend.component_validator import validate_component_record
+from backend.config import DATASHEET_DIR, settings
+from backend.database import Component, ComponentPinout, ComponentSpec
+
+KEY_PAGE_RULES: list[tuple[str, int, str]] = [
+    (r"absolute\s+maximum\s+ratings|极限参数|最大额定值", 5, "Absolute Maximum Ratings"),
+    (r"recommended\s+operating\s+conditions|推荐工作条件|electrical\s+characteristics|电气特性", 4, "Electrical Characteristics"),
+    (r"pin\s+configuration|pin\s+functions|pinout|引脚定义|管脚定义", 4, "Pin Configuration"),
+    (r"features|general\s+description|特性|概述", 2, "Features & Overview"),
+    (r"package\s+outline|mechanical\s+data|封装尺寸", 2, "Package Outline"),
+]
+
+
+def locate_key_pages(pdf_path: Path, max_pages: int = 5) -> dict[str, Any]:
+    doc = fitz.open(pdf_path.as_posix())
+    total_pages = len(doc)
+    scored: list[dict[str, Any]] = []
+
+    for idx in range(total_pages):
+        text = doc[idx].get_text("text") or ""
+        score = 0
+        matched_tags: list[str] = []
+        for pattern, weight, tag in KEY_PAGE_RULES:
+            if re.search(pattern, text, re.IGNORECASE):
+                score += weight
+                matched_tags.append(tag)
+        if idx == 0 and score == 0:
+            score = 1
+            matched_tags.append("Cover Page")
+        if score > 0:
+            scored.append({"page": idx + 1, "score": score, "tags": matched_tags})
+
+    doc.close()
+    scored.sort(key=lambda x: (-x["score"], x["page"]))
+    selected = sorted(scored[:max_pages], key=lambda x: x["page"])
+    if not selected and total_pages > 0:
+        selected = [{"page": 1, "score": 1, "tags": ["First Page"]}]
+
+    return {
+        "total_pages": total_pages,
+        "selected_pages": selected,
+        "token_saving_pct": round((1 - len(selected) / max(total_pages, 1)) * 100, 1),
+    }
+
+
+def _render_page_base64(doc: fitz.Document, page_number: int, zoom: float = 1.5) -> str:
+    page = doc[page_number - 1]
+    pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom))
+    return base64.b64encode(pix.tobytes("png")).decode("ascii")
+
+
+def _extract_with_maas(pdf_path: Path, selected_pages: list[int], hint_mpn: str = "") -> dict[str, Any]:
+    doc = fitz.open(pdf_path.as_posix())
+    content_parts: list[dict[str, Any]] = [
+        {
+            "type": "text",
+            "text": (
+                "你是电子元器件 Datasheet 多模态结构化抽取专家。请严格从以下芯片手册关键页图像与文本中提取真实参数，"
+                "禁止编造任何手册中未出现的数字；必须严格区分推荐工作上限(RECOMMENDED)与绝对最大极限(ABS_MAX)，"
+                "以及工作环温(temp_max)与极限结温(tj_max)；每条参数必须标注真实页码 page_number 与原文句子 evidence_snippet。\n"
+                f"提示型号(可参考): {hint_mpn}\n"
+                "请仅输出合法 JSON，格式如下：\n"
+                '{"mpn":"型号","manufacturer":"厂商","origin_type":"imported或domestic","category":"LDO|DC-DC-Fixed|DC-DC-Adj|OpAmp|Interface|MCU|USB-UART",'
+                '"package":"封装如SOIC-8","pin_count":8,"unit_price_cny":1.0,"description":"一句话简介",'
+                '"specs":[{"param_key":"vin_min|vin_max|vin_abs_max|vout|vref|iout_max|temp_min|temp_max|tj_max|r_theta_ja|fsw|gbw|data_rate",'
+                '"param_label":"中文名","rating_type":"RECOMMENDED|ABS_MAX|TYPICAL","value_num":15.0,"value_text":"15.0","unit":"V","test_condition":"条件","page_number":2,"evidence_snippet":"原文句子","highlight_keyword":"15V"}],'
+                '"pinouts":[{"pin_number":1,"pin_name":"GND","pin_function":"Ground","canonical_role":"GND","page_number":3}]}'
+            ),
+        }
+    ]
+
+    for pg in selected_pages[:4]:
+        if 1 <= pg <= len(doc):
+            pg_text = (doc[pg - 1].get_text("text") or "")[:2000]
+            img_b64 = _render_page_base64(doc, pg, zoom=1.4)
+            content_parts.append({"type": "text", "text": f"--- Page {pg} Text ---\n{pg_text}"})
+            content_parts.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{img_b64}"}})
+    doc.close()
+
+    headers = {
+        "Authorization": f"Bearer {settings.MAAS_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "model": settings.MAAS_VISION_MODEL,
+        "messages": [{"role": "user", "content": content_parts}],
+        "temperature": 0.1,
+    }
+    resp = httpx.post(f"{settings.MAAS_BASE_URL}/chat/completions", headers=headers, json=payload, timeout=60.0)
+    resp.raise_for_status()
+    raw = resp.json()["choices"][0]["message"]["content"]
+    match = re.search(r"\{[\s\S]*\}", raw)
+    if not match:
+        raise ValueError("MaaS response did not contain valid JSON")
+    return json.loads(match.group(0))
+
+
+def _normalize_value(num: float, unit: str) -> tuple[float, str]:
+    u = unit.strip()
+    if u.lower() == "mv":
+        return round(num / 1000.0, 4), "V"
+    if u.lower() == "ma":
+        return round(num / 1000.0, 4), "A"
+    if u.lower() == "ua":
+        return round(num / 1_000_000.0, 6), "A"
+    return num, u
+
+
+def _extract_offline_rule_based(pdf_path: Path, selected_pages: list[int], hint_mpn: str = "") -> dict[str, Any]:
+    doc = fitz.open(pdf_path.as_posix())
+    pages_text: dict[int, str] = {}
+    for pg in selected_pages:
+        if 1 <= pg <= len(doc):
+            pages_text[pg] = doc[pg - 1].get_text("text") or ""
+    full_text = "\n".join(pages_text.values())
+    doc.close()
+
+    stem_mpn = hint_mpn.strip() or pdf_path.stem.replace("_", "-")
+    pkg_match = re.search(r"\b(SOT-223|SOT-23-[356]|SOIC-8-EP|SOIC-8|SOP-8|SOP-16|SSOP-28|TO-263-5|LQFP-48|QFN-\d+|DIP-\d+)\b", full_text, re.IGNORECASE)
+    package = pkg_match.group(1).upper() if pkg_match else "SOIC-8"
+
+    category = "LDO"
+    if re.search(r"vref|vsense|vfb|adjustable\s+buck", full_text, re.IGNORECASE):
+        category = "DC-DC-Adj"
+    elif re.search(r"buck|switching|dc-dc|降压|2596", full_text, re.IGNORECASE):
+        category = "DC-DC-Fixed"
+    elif re.search(r"opamp|operational\s+amplifier|运放|358|gbw", full_text, re.IGNORECASE):
+        category = "OpAmp"
+    elif re.search(r"rs-485|rs485|transceiver|485", full_text, re.IGNORECASE):
+        category = "Interface"
+    elif re.search(r"cortex|mcu|microcontroller|flash|stm32|gd32", full_text, re.IGNORECASE):
+        category = "MCU"
+    elif re.search(r"usb|uart|ch340|ft232", full_text, re.IGNORECASE):
+        category = "USB-UART"
+
+    origin_type = "domestic" if re.search(r"domestic|china|圣邦微|芯龙|思瑞浦|兆易|沁恒|润石|贝岭|芯洲|拓尔微|国产", full_text, re.IGNORECASE) else "imported"
+
+    specs: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+
+    def add_spec(key: str, label: str, num: float, unit: str, pg: int, snippet: str, kw: str, rating: str = "RECOMMENDED", cond: str = "Datasheet") -> None:
+        if key in seen_keys:
+            return
+        norm_num, norm_unit = _normalize_value(num, unit)
+        seen_keys.add(key)
+        specs.append(
+            {
+                "param_key": key,
+                "param_label": label,
+                "rating_type": rating,
+                "value_num": norm_num,
+                "value_text": str(norm_num),
+                "unit": norm_unit,
+                "test_condition": cond,
+                "page_number": pg,
+                "evidence_snippet": snippet.strip()[:180],
+                "highlight_keyword": kw,
+            }
+        )
+
+    for pg, text in pages_text.items():
+        for line in text.splitlines():
+            clean = line.strip()
+            if not clean:
+                continue
+            m_range = re.search(r"(?:input|supply|operating|vdd|vcc)[^\d\-]{0,30}(\d+(?:\.\d+)?)\s*(m?V)\s*(?:to|~|-)\s*(\d+(?:\.\d+)?)\s*(m?V)", clean, re.IGNORECASE)
+            if m_range:
+                add_spec("vin_min", "最小工作输入电压 Vin_min", float(m_range.group(1)), m_range.group(2), pg, clean, f"{m_range.group(1)}{m_range.group(2)}")
+                add_spec("vin_max", "最大推荐输入电压 Vin_max", float(m_range.group(3)), m_range.group(4), pg, clean, f"{m_range.group(3)}{m_range.group(4)}")
+            m_vmax = re.search(r"(?:absolute\s+maximum)\s+(?:input|supply)\s+voltage[^\d]{0,20}(\d+(?:\.\d+)?)\s*(V)", clean, re.IGNORECASE)
+            if m_vmax:
+                add_spec("vin_abs_max", "绝对最大耐压 Vin_abs_max", float(m_vmax.group(1)), m_vmax.group(2), pg, clean, f"{m_vmax.group(1)}{m_vmax.group(2)}", "ABS_MAX", "Absolute Max")
+            m_vout = re.search(r"output\s+voltage[^\d]{0,25}(\d+(?:\.\d+)?)\s*(V)", clean, re.IGNORECASE)
+            if m_vout:
+                add_spec("vout", "输出电压 Vout", float(m_vout.group(1)), m_vout.group(2), pg, clean, f"{m_vout.group(1)}{m_vout.group(2)}")
+            m_iout = re.search(r"(?:output|load)\s+current[^\d]{0,25}(\d+(?:\.\d+)?)\s*(m?A)", clean, re.IGNORECASE)
+            if m_iout:
+                add_spec("iout_max", "最大输出电流 Iout_max", float(m_iout.group(1)), m_iout.group(2), pg, clean, f"{m_iout.group(1)}{m_iout.group(2)}")
+            m_temp = re.search(r"(-\d+)\s*°?C\s*(?:to|~)\s*\+?(\d+)\s*°?C", clean, re.IGNORECASE)
+            if m_temp:
+                add_spec("temp_min", "最低工作温度 Temp_min", float(m_temp.group(1)), "°C", pg, clean, f"{m_temp.group(1)}°C")
+                add_spec("temp_max", "最高工作温度 Temp_max", float(m_temp.group(2)), "°C", pg, clean, f"{m_temp.group(2)}°C")
+
+    pinouts: list[dict[str, Any]] = []
+    seen_pins: set[int] = set()
+    for pg, text in pages_text.items():
+        for m_pin in re.finditer(r"^\s*(\d{1,2})\s+([A-Z0-9_/#+-]{2,12})\s+([A-Z0-9_]{2,10})\s+([A-Za-z0-9 ,/()+-]{3,60})$", text, re.MULTILINE):
+            pnum = int(m_pin.group(1))
+            if 1 <= pnum <= 64 and pnum not in seen_pins:
+                seen_pins.add(pnum)
+                pinouts.append(
+                    {
+                        "pin_number": pnum,
+                        "pin_name": m_pin.group(2).strip(),
+                        "canonical_role": m_pin.group(3).strip().upper(),
+                        "pin_function": m_pin.group(4).strip(),
+                        "page_number": pg,
+                    }
+                )
+
+    return {
+        "mpn": stem_mpn,
+        "manufacturer": "Uploaded Datasheet",
+        "origin_type": origin_type,
+        "category": category,
+        "package": package,
+        "pin_count": len(pinouts) if pinouts else 8,
+        "unit_price_cny": 1.0,
+        "description": f"通过多模态 PDF 流水线自动解析入库的 {category} 器件（{package}）。",
+        "specs": specs,
+        "pinouts": pinouts,
+    }
+
+
+def ingest_datasheet_pdf(
+    db: Session,
+    pdf_bytes: bytes,
+    original_filename: str,
+    hint_mpn: str = "",
+    origin_type_override: str = "",
+    unit_price_override: float | None = None,
+) -> dict[str, Any]:
+    """端到端 PDF 入库流水线（v2.2 安全加固：唯一存储键防覆盖、页数上限校验、禁止覆盖已 VERIFIED 生效器件）"""
+    t0 = time.perf_counter()
+    if len(pdf_bytes) > settings.MAX_PDF_BYTES:
+        raise ValueError(f"PDF 体积超过限制（最大 {round(settings.MAX_PDF_BYTES / (1024 * 1024), 1)} MB）")
+
+    # 先验证是否为合法 PDF 且未超过页数上限，再落盘（防覆盖既有文件、解析失败不留脏文件）
+    try:
+        probe_doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        page_count = len(probe_doc)
+        probe_doc.close()
+    except Exception as exc:
+        raise ValueError(f"无法解析 PDF 文件，可能已损坏或格式非法: {exc}") from exc
+
+    if page_count <= 0 or page_count > settings.MAX_PDF_PAGES:
+        raise ValueError(f"PDF 页数 ({page_count}) 超出允许范围 (1..{settings.MAX_PDF_PAGES})")
+
+    base_clean = "".join(ch if ch.isalnum() or ch in ("-", "_", ".") else "_" for ch in Path(original_filename).name)
+    if not base_clean.lower().endswith(".pdf"):
+        base_clean += ".pdf"
+    # 使用服务端唯一前缀防止同名覆盖原溯源证据文件
+    unique_name = f"{uuid.uuid4().hex[:12]}_{base_clean}"
+    pdf_path = DATASHEET_DIR / unique_name
+    pdf_path.write_bytes(pdf_bytes)
+
+    try:
+        locator = locate_key_pages(pdf_path)
+        selected_page_nums = [p["page"] for p in locator["selected_pages"]]
+
+        extractor_mode = "offline-rule-parser"
+        if settings.maas_enabled:
+            try:
+                parsed = _extract_with_maas(pdf_path, selected_page_nums, hint_mpn=hint_mpn)
+                extractor_mode = f"huaweicloud-maas ({settings.MAAS_VISION_MODEL})"
+            except Exception:
+                parsed = _extract_offline_rule_based(pdf_path, selected_page_nums, hint_mpn=hint_mpn)
+                extractor_mode = "offline-rule-fallback"
+        else:
+            parsed = _extract_offline_rule_based(pdf_path, selected_page_nums, hint_mpn=hint_mpn)
+
+        if origin_type_override in ("imported", "domestic"):
+            parsed["origin_type"] = origin_type_override
+        if unit_price_override is not None and unit_price_override >= 0:
+            parsed["unit_price_cny"] = unit_price_override
+
+        mpn = (hint_mpn.strip() or parsed.get("mpn") or Path(base_clean).stem).upper()
+        parsed["mpn"] = mpn
+
+        # 保护既有已核验生效器件：禁止通过普通导入覆盖已 VERIFIED 器件及其原厂证据
+        existing_comp = db.query(Component).filter(Component.mpn == mpn).first()
+        if existing_comp and existing_comp.verification_status == "VERIFIED":
+            raise PermissionError(
+                f"器件 {mpn} 已处于 VERIFIED 生效状态，禁止直接覆盖原厂规格与证据；如需录入新版本请使用带修订后缀的型号名。"
+            )
+
+        gate = validate_component_record(parsed, pdf_path=pdf_path, trusted_source=False)
+        safe_name = unique_name
+    except Exception:
+        # 任何校验/冲突/解析失败，立即清理刚写入的临时 PDF，保证零脏文件且原证据完好
+        if pdf_path.exists():
+            pdf_path.unlink(missing_ok=True)
+        raise
+
+    comp = existing_comp
+    if comp:
+        comp.manufacturer = parsed.get("manufacturer", comp.manufacturer)
+        comp.origin_type = parsed.get("origin_type", comp.origin_type)
+        comp.category = parsed.get("category", comp.category)
+        comp.package = parsed.get("package", comp.package)
+        comp.pin_count = int(parsed.get("pin_count", comp.pin_count or 0))
+        comp.unit_price_cny = float(parsed.get("unit_price_cny", comp.unit_price_cny or 1.0))
+        comp.description = parsed.get("description", comp.description)
+        comp.datasheet_file = safe_name
+        comp.datasheet_pages = locator["total_pages"]
+        comp.verification_status = gate["verification_status"]
+        comp.partial_pinout = gate["partial_pinout"]
+        comp.integrity_notes = gate["integrity_notes"]
+        db.query(ComponentSpec).filter(ComponentSpec.component_id == comp.id).delete(synchronize_session="fetch")
+        db.query(ComponentPinout).filter(ComponentPinout.component_id == comp.id).delete(synchronize_session="fetch")
+    else:
+        comp = Component(
+            mpn=mpn,
+            manufacturer=parsed.get("manufacturer", "Unknown"),
+            origin_type=parsed.get("origin_type", "domestic"),
+            category=parsed.get("category", "LDO"),
+            package=parsed.get("package", "SOIC-8"),
+            pin_count=int(parsed.get("pin_count", 0)),
+            unit_price_cny=float(parsed.get("unit_price_cny", 1.0)),
+            lifecycle="Active",
+            description=parsed.get("description", ""),
+            datasheet_file=safe_name,
+            datasheet_pages=locator["total_pages"],
+            verification_status=gate["verification_status"],
+            partial_pinout=gate["partial_pinout"],
+            integrity_notes=gate["integrity_notes"],
+        )
+        db.add(comp)
+        db.flush()
+
+    for sp in parsed.get("specs", []):
+        db.add(
+            ComponentSpec(
+                component_id=comp.id,
+                param_key=sp["param_key"],
+                param_label=sp.get("param_label", sp["param_key"]),
+                rating_type=sp.get("rating_type", "RECOMMENDED"),
+                value_num=sp.get("value_num"),
+                value_text=str(sp.get("value_text", "")),
+                unit=sp.get("unit", ""),
+                test_condition=sp.get("test_condition", ""),
+                page_number=int(sp.get("page_number", 1)),
+                evidence_snippet=sp.get("evidence_snippet", ""),
+                highlight_keyword=sp.get("highlight_keyword", ""),
+            )
+        )
+
+    for pin in parsed.get("pinouts", []):
+        db.add(
+            ComponentPinout(
+                component_id=comp.id,
+                pin_number=int(pin["pin_number"]),
+                pin_name=str(pin["pin_name"]),
+                pin_function=str(pin.get("pin_function", "")),
+                canonical_role=str(pin.get("canonical_role", pin["pin_name"])).upper(),
+                page_number=int(pin.get("page_number", 1)),
+            )
+        )
+
+    db.commit()
+    db.expire_all()
+    elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
+
+    return {
+        "component_id": comp.id,
+        "mpn": comp.mpn,
+        "category": comp.category,
+        "package": comp.package,
+        "origin_type": comp.origin_type,
+        "datasheet_file": safe_name,
+        "verification_status": comp.verification_status,
+        "partial_pinout": comp.partial_pinout,
+        "integrity_notes": comp.integrity_notes,
+        "gate_errors": gate["hard_errors"],
+        "gate_warnings": gate["warnings"],
+        "extractor_mode": extractor_mode,
+        "elapsed_ms": elapsed_ms,
+        "locator": locator,
+        "extracted_specs_count": len(parsed.get("specs", [])),
+        "extracted_pinouts_count": len(parsed.get("pinouts", [])),
+        "specs": parsed.get("specs", []),
+        "pinouts": parsed.get("pinouts", []),
+    }
+
+
+def render_page_with_highlight(pdf_filename: str, page_number: int, keyword: str = "") -> bytes:
+    pdf_path = DATASHEET_DIR / Path(pdf_filename).name
+    if not pdf_path.exists():
+        raise FileNotFoundError(f"Datasheet not found: {pdf_filename}")
+
+    doc = fitz.open(pdf_path.as_posix())
+    pg_idx = max(0, min(page_number - 1, len(doc) - 1))
+    page = doc[pg_idx]
+
+    if keyword.strip():
+        candidates = [keyword.strip()]
+        no_space = keyword.strip().replace(" ", "")
+        if no_space != keyword.strip():
+            candidates.append(no_space)
+        matched_rects: list[fitz.Rect] = []
+        for kw in candidates:
+            rects = page.search_for(kw)
+            if rects:
+                matched_rects = rects
+                break
+        for rect in matched_rects:
+            expanded = fitz.Rect(max(28, rect.x0 - 6), rect.y0 - 3, min(page.rect.width - 28, rect.x1 + 140), rect.y1 + 3)
+            annot = page.add_rect_annot(expanded)
+            annot.set_colors(stroke=(0.92, 0.35, 0.05), fill=(1.0, 0.92, 0.23))
+            annot.set_opacity(0.42)
+            annot.set_border(width=1.6)
+            annot.update()
+
+    # 按最大像素上限自适应缩放，防止超大尺寸 PDF 导致渲染内存暴涨 DoS
+    max_dim = max(float(page.rect.width), float(page.rect.height), 1.0)
+    zoom = min(1.8, float(settings.MAX_RENDER_PIXELS) / max_dim)
+    pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), annots=True)
+    png_bytes = pix.tobytes("png")
+    doc.close()
+    return png_bytes
