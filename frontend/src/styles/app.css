@@ -334,10 +334,13 @@ select:focus-visible {
   display: grid;
   grid-template-columns: 310px minmax(0, 1fr) 378px;
   gap: 15px;
-  align-items: start;
+  align-items: stretch;
 }
 
 .glass-panel {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
   background: var(--glass-panel);
   backdrop-filter: blur(28px) saturate(185%);
   -webkit-backdrop-filter: blur(28px) saturate(185%);
@@ -522,7 +525,7 @@ select:focus-visible {
   display: flex;
   flex-direction: column;
   gap: 3px;
-  max-height: 158px;
+  max-height: 210px;
   overflow-y: auto;
   padding-bottom: 8px;
   border-bottom: 1px solid var(--line);
@@ -752,8 +755,8 @@ select:focus-visible {
 }
 
 .panel-footer-action {
-  margin-top: 12px;
-  padding-top: 11px;
+  margin-top: auto;
+  padding-top: 14px;
   border-top: 1px solid var(--line);
 }
 
@@ -1055,10 +1058,13 @@ select:focus-visible {
 
 .pdf-img-stage {
   position: relative;
-  min-height: 230px;
+  min-height: 220px;
+  max-height: 360px;
+  overflow-y: auto;
   background: #f8fafc;
-  display: grid;
-  place-items: center;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
 }
 
 .pdf-img-stage img {
@@ -1131,8 +1137,8 @@ select:focus-visible {
 }
 
 .scope-footnote {
-  margin-top: 10px;
-  padding-top: 8px;
+  margin-top: auto;
+  padding-top: 10px;
   border-top: 1px solid var(--line);
   font-size: 10.5px;
   color: var(--ink-3);
