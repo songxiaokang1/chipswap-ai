@@ -8,6 +8,7 @@ from typing import Any
 
 import httpx
 import pymupdf as fitz
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from backend.config import settings
@@ -240,6 +241,24 @@ def get_available_packages(db: Session) -> dict[str, list[str]]:
     return grouped
 
 
+def _escape_like(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _find_component_safe(db: Session, mpn: str) -> Component | None:
+    q = (mpn or "").strip()
+    if not q:
+        return None
+    comp = db.query(Component).filter(func.lower(Component.mpn) == q.lower()).first()
+    if comp:
+        return comp
+    if len(q) < 3 or set(q).issubset({"%", "_", "*", "?"}):
+        return None
+    escaped = _escape_like(q.lower()) + "%"
+    hits = db.query(Component).filter(func.lower(Component.mpn).like(escaped, escape="\\")).all()
+    return hits[0] if len(hits) == 1 else None
+
+
 def get_condition_schema_payload(
     db: Session,
     mpn: str | None = None,
@@ -250,12 +269,7 @@ def get_condition_schema_payload(
     resolved_category = (category or "").strip() or None
 
     if mpn and mpn.strip():
-        q = mpn.strip()
-        comp = db.query(Component).filter(Component.mpn.ilike(q)).first()
-        if not comp:
-            hits = db.query(Component).filter(Component.mpn.ilike(f"{q}%")).all()
-            if len(hits) == 1:
-                comp = hits[0]
+        comp = _find_component_safe(db, mpn)
         if comp:
             comp_info = {
                 "mpn": comp.mpn,
@@ -588,16 +602,7 @@ def is_passive_designator(designator: str) -> bool:
 
 
 def _match_component_in_db(db: Session, mpn: str) -> Component | None:
-    q = (mpn or "").strip()
-    if not q:
-        return None
-    comp = db.query(Component).filter(Component.mpn.ilike(q)).first()
-    if comp:
-        return comp
-    hits = db.query(Component).filter(Component.mpn.ilike(f"{q}%")).all()
-    if len(hits) == 1:
-        return hits[0]
-    return None
+    return _find_component_safe(db, mpn)
 
 
 def _build_prefilled_item(
@@ -745,23 +750,26 @@ def validate_magic_header(content: bytes, ext: str) -> None:
         raise ValueError(f"不支持的文件扩展名: {ext}")
 
 
-def _pdf_first_page_to_png(pdf_bytes: bytes) -> bytes:
+def _pdf_page_to_png(pdf_bytes: bytes, page_1based: int = 1) -> tuple[bytes, int, int]:
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     try:
-        if doc.page_count < 1:
+        total = doc.page_count
+        if total < 1:
             raise ValueError("PDF 文件无有效页面")
-        page = doc.load_page(0)
+        if page_1based < 1 or page_1based > total:
+            raise ValueError(f"PDF 页码 {page_1based} 越界（共 {total} 页）")
+        page = doc.load_page(page_1based - 1)
         rect = page.rect
         max_dim = max(rect.width, rect.height, 1.0)
         zoom = min(2.0, settings.MAX_RENDER_PIXELS / max_dim)
         pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
-        return pix.tobytes("png")
+        return pix.tobytes("png"), page_1based, total
     finally:
         doc.close()
 
 
 def _coerce_optional_float(val: Any) -> float | None:
-    if val is None or val == "":
+    if val is None or val == "" or isinstance(val, bool):
         return None
     try:
         f = float(val)
@@ -770,25 +778,33 @@ def _coerce_optional_float(val: Any) -> float | None:
         return None
 
 
+def _coerce_positive_int(val: Any, default: int = 1) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, int):
+        return val if 1 <= val <= 1_000_000 else default
+    s = str(val).strip()
+    if re.match(r"^\+?\d+(?:\.0+)?$", s):
+        iv = int(s.split(".", 1)[0])
+        if 1 <= iv <= 1_000_000:
+            return iv
+    return default
+
+
 def prescreen_schematic_bytes(
     db: Session,
     content: bytes,
     filename: str,
     ext: str,
+    page: int = 1,
 ) -> dict[str, Any]:
     """AI 原理图视觉粗筛：仅提取 IC 与周边工况并标注置信度，绝不输出红绿灯或替代结论"""
     validate_magic_header(content, ext)
 
-    if not settings.maas_enabled:
-        return {
-            "prescreen_mode": "offline_fallback",
-            "filename": filename,
-            "detected_items": [],
-            "message": "未配置 MaaS 视觉模型凭据，请切换单颗精准选型、上传 BOM 或使用演示预筛样例",
-        }
-
+    pdf_page_scanned: int | None = None
+    pdf_total_pages: int | None = None
     if ext.lower() == ".pdf":
-        img_bytes = _pdf_first_page_to_png(content)
+        img_bytes, pdf_page_scanned, pdf_total_pages = _pdf_page_to_png(content, page_1based=page)
         mime = "image/png"
     else:
         img_bytes = content
@@ -798,6 +814,21 @@ def prescreen_schematic_bytes(
             ".jpeg": "image/jpeg",
             ".webp": "image/webp",
         }.get(ext.lower(), "image/png")
+
+    if not settings.maas_enabled:
+        extra_page = (
+            f"（PDF 共 {pdf_total_pages} 页，当前指定第 {pdf_page_scanned} 页）"
+            if pdf_total_pages is not None
+            else ""
+        )
+        return {
+            "prescreen_mode": "offline_fallback",
+            "filename": filename,
+            "pdf_page_scanned": pdf_page_scanned,
+            "pdf_total_pages": pdf_total_pages,
+            "detected_items": [],
+            "message": f"未配置 MaaS 视觉模型凭据{extra_page}，请切换单颗精准选型、上传 BOM 或使用演示预筛样例",
+        }
 
     b64 = base64.b64encode(img_bytes).decode("ascii")
     prompt = (
@@ -851,13 +882,21 @@ def prescreen_schematic_bytes(
         }
 
     detected: list[dict[str, Any]] = []
-    for raw_item in parsed.get("items", []):
+    skipped_items = 0
+    raw_items = parsed.get("items") if isinstance(parsed, dict) else []
+    if not isinstance(raw_items, list):
+        raw_items = []
+    for raw_item in raw_items:
         if not isinstance(raw_item, dict):
+            skipped_items += 1
             continue
         mpn = str(raw_item.get("mpn") or "").strip()
         if not mpn:
+            skipped_items += 1
             continue
-        sub_obj = raw_item.get("subcircuit") or {}
+        sub_obj = raw_item.get("subcircuit")
+        if not isinstance(sub_obj, dict):
+            sub_obj = {}
         raw_sub: dict[str, Any] = {}
         confs: dict[str, str] = {}
         for k in ("design_vin_max", "vout_target", "iload_a", "tamb_c", "rtop_kohm", "rbot_kohm", "inductor_uh", "mcu_io_v"):
@@ -884,16 +923,24 @@ def prescreen_schematic_bytes(
                 designator=str(raw_item.get("designator") or f"U{len(detected) + 1}"),
                 mpn=mpn,
                 package=str(raw_item.get("package") or ""),
-                quantity=int(raw_item.get("quantity") or 1),
+                quantity=_coerce_positive_int(raw_item.get("quantity"), default=1),
                 raw_subcircuit=raw_sub,
                 source_tag="ai_vision",
                 field_confidences=confs,
             )
         )
 
+    page_hint = (
+        f"（已扫描 PDF 第 {pdf_page_scanned}/{pdf_total_pages} 页，如需识别其他页请指定页码或上传局部截图）"
+        if pdf_total_pages and pdf_total_pages > 1
+        else ""
+    )
+    skip_hint = f"（已自动忽略 {skipped_items} 条格式异常的模型输出）" if skipped_items else ""
     return {
         "prescreen_mode": "maas_vision",
         "filename": filename,
+        "pdf_page_scanned": pdf_page_scanned,
+        "pdf_total_pages": pdf_total_pages,
         "detected_items": detected,
-        "message": f"AI 视觉粗筛识别到 {len(detected)} 颗 IC，请工程师逐项核对工况参数后再提交 CA-ZDSA 确定性预审。",
+        "message": f"AI 视觉粗筛识别到 {len(detected)} 颗 IC{page_hint}{skip_hint}，请工程师逐项核对工况参数后再提交 CA-ZDSA 确定性预审。",
     }

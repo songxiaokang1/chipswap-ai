@@ -236,6 +236,18 @@ export default function App() {
           setSelectedCandMpn(best?.cand_mpn ?? null);
           setActiveRuleId(null);
           setEvidenceFocus(buildDefaultEvidence(best));
+          if (res.input_errors_summary && res.input_errors_summary.length > 0) {
+            const detail = res.input_errors_summary
+              .map(
+                (item) =>
+                  `第${item.row_number ?? "?"}行 ${item.designator}(${item.mpn}): ${item.errors.join("；")}`
+              )
+              .join(" | ");
+            setNotice({
+              tone: "warn",
+              text: `检测到 ${res.input_errors_summary.length} 项输入参数解析异常（已阻断自动采纳）：${detail}`,
+            });
+          }
         });
         fetchHealth().then(setHealth).catch(() => undefined);
       } catch (err) {

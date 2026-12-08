@@ -3,6 +3,9 @@ from __future__ import annotations
 import hashlib
 import hmac
 import secrets
+import threading
+import time
+from collections import deque
 from dataclasses import dataclass
 from typing import Optional
 
@@ -106,3 +109,48 @@ async def read_upload_limited(upload: UploadFile, max_bytes: int, label: str = "
             )
         chunks.append(chunk)
     return b"".join(chunks)
+
+
+class SlidingWindowRateLimiter:
+    """轻量内存滑动窗口速率限制器（防匿名滥用 CPU/DB/MaaS 配额）"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._buckets: dict[str, deque[float]] = {}
+
+    def check(self, key: str, limit: int, window_seconds: float = 60.0) -> bool:
+        if limit <= 0:
+            return True
+        now = time.monotonic()
+        cutoff = now - window_seconds
+        with self._lock:
+            q = self._buckets.get(key)
+            if q is None:
+                q = deque()
+                self._buckets[key] = q
+            while q and q[0] < cutoff:
+                q.popleft()
+            if len(q) >= limit:
+                return False
+            q.append(now)
+            return True
+
+    def reset(self) -> None:
+        with self._lock:
+            self._buckets.clear()
+
+
+rate_limiter = SlidingWindowRateLimiter()
+
+
+def enforce_rate_limit(request: Request, bucket: str, limit_per_min: int) -> None:
+    actor = get_current_actor(request)
+    if actor.is_engineer:
+        return
+    client_host = (request.client.host if request.client else "") or "unknown"
+    client_id = actor.actor_id or client_host
+    if not rate_limiter.check(f"{bucket}:{client_id}", limit_per_min, 60.0):
+        raise HTTPException(
+            status_code=429,
+            detail=f"请求过于频繁（{bucket} 限制 {limit_per_min} 次/分钟），请稍后再试",
+        )

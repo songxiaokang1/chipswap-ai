@@ -15,6 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from backend.ca_zdsa_engine import RULE_ENGINE_VERSION
@@ -26,6 +27,7 @@ from backend.database import BomAudit, Component, SessionLocal, get_db, init_db
 from backend.pdf_pipeline import ingest_datasheet_pdf, render_page_with_highlight
 from backend.security import (
     Actor,
+    enforce_rate_limit,
     ensure_session_actor,
     get_current_actor,
     read_upload_limited,
@@ -46,6 +48,7 @@ HEAVY_TASK_SEMAPHORE = asyncio.Semaphore(settings.MAX_HEAVY_CONCURRENCY)
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    settings.assert_production_safety()
     init_db()
     db = SessionLocal()
     try:
@@ -64,9 +67,10 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=settings.CORS_ORIGINS,
+    allow_credentials=bool(settings.CORS_ORIGINS and "*" not in settings.CORS_ORIGINS),
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "X-Engineer-Key"],
 )
 
 
@@ -145,6 +149,7 @@ def confirm_component_verified(
                 "value_num": s.value_num,
                 "value_text": s.value_text,
                 "page_number": s.page_number,
+                "evidence_snippet": s.evidence_snippet,
                 "highlight_keyword": s.highlight_keyword,
             }
             for s in comp.specs
@@ -194,8 +199,8 @@ def compare_two_components(
     design_vin_max: Optional[float] = Query(None),
     db: Session = Depends(get_db),
 ):
-    orig = db.query(Component).filter(Component.mpn.ilike(orig_mpn.strip())).first()
-    cand = db.query(Component).filter(Component.mpn.ilike(cand_mpn.strip())).first()
+    orig = db.query(Component).filter(func.lower(Component.mpn) == orig_mpn.strip().lower()).first()
+    cand = db.query(Component).filter(func.lower(Component.mpn) == cand_mpn.strip().lower()).first()
     if not orig or not cand:
         raise HTTPException(status_code=404, detail="原厂或国产芯片型号未在 RDS 芯片库中找到")
     return evaluate_pair(orig, cand, design_vin_max=design_vin_max)
@@ -279,10 +284,13 @@ def get_workflow_condition_schema(
 
 @app.post("/api/workflow/prescreen")
 async def prescreen_workflow_input(
+    request: Request,
     file: Optional[UploadFile] = File(None),
     demo: bool = Form(False),
+    page: int = Form(1, ge=1, le=50),
     db: Session = Depends(get_db),
 ):
+    enforce_rate_limit(request, "prescreen", settings.RATE_LIMIT_PRESCREEN_PER_MIN)
     if demo and file is None:
         async with HEAVY_TASK_SEMAPHORE:
             parsed = await anyio.to_thread.run_sync(
@@ -314,7 +322,7 @@ async def prescreen_workflow_input(
         content = await read_upload_limited(file, settings.MAX_IMAGE_BYTES, "原理图图片")
         async with HEAVY_TASK_SEMAPHORE:
             try:
-                return await anyio.to_thread.run_sync(prescreen_schematic_bytes, db, content, filename, ext)
+                return await anyio.to_thread.run_sync(prescreen_schematic_bytes, db, content, filename, ext, page)
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -322,7 +330,7 @@ async def prescreen_workflow_input(
         content = await read_upload_limited(file, settings.MAX_PDF_BYTES, "原理图 PDF")
         async with HEAVY_TASK_SEMAPHORE:
             try:
-                return await anyio.to_thread.run_sync(prescreen_schematic_bytes, db, content, filename, ext)
+                return await anyio.to_thread.run_sync(prescreen_schematic_bytes, db, content, filename, ext, page)
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -339,6 +347,7 @@ async def audit_confirmed_workflow(
     response: Response,
     db: Session = Depends(get_db),
 ):
+    enforce_rate_limit(request, "audit", settings.RATE_LIMIT_AUDIT_PER_MIN)
     actor = ensure_session_actor(request, response)
     normalized_items = [_normalize_confirmed_item(i, item) for i, item in enumerate(payload.items)]
     mode = "zero_mod" if payload.mod_tolerance == "L0" else "max_saving"
@@ -367,6 +376,7 @@ async def run_demo_bom_audit(
     package_filter_mode: Optional[str] = Query(None, description="hard_filter 或 soft_boost"),
     db: Session = Depends(get_db),
 ):
+    enforce_rate_limit(request, "audit", settings.RATE_LIMIT_AUDIT_PER_MIN)
     actor = ensure_session_actor(request, response)
     pkg_pref = _build_optional_pkg_pref(package_policy, preferred_packages, package_filter_mode)
     async with HEAVY_TASK_SEMAPHORE:
@@ -395,6 +405,7 @@ async def upload_and_audit_bom(
     package_filter_mode: Optional[str] = Form(None),
     db: Session = Depends(get_db),
 ):
+    enforce_rate_limit(request, "audit", settings.RATE_LIMIT_AUDIT_PER_MIN)
     actor = ensure_session_actor(request, response)
     content = await read_upload_limited(file, settings.MAX_BOM_BYTES, "BOM 文件")
     pkg_pref = _build_optional_pkg_pref(package_policy, preferred_packages, package_filter_mode)
@@ -629,11 +640,10 @@ async def render_datasheet_page(
     return Response(content=png, media_type="image/png")
 
 
+# 仅对外提供构建产物目录 frontend/dist/assets，不再暴露整个 frontend 源码目录
 FRONTEND_DIST_DIR = FRONTEND_DIR / "dist"
 if (FRONTEND_DIST_DIR / "assets").exists():
     app.mount("/assets", StaticFiles(directory=(FRONTEND_DIST_DIR / "assets").as_posix()), name="assets")
-if FRONTEND_DIR.exists():
-    app.mount("/static", StaticFiles(directory=FRONTEND_DIR.as_posix()), name="static")
 
 
 @app.get("/")
@@ -641,9 +651,6 @@ def serve_index():
     dist_index = FRONTEND_DIST_DIR / "index.html"
     if dist_index.exists():
         return FileResponse(dist_index.as_posix())
-    index_file = FRONTEND_DIR / "index.html"
-    if index_file.exists():
-        return FileResponse(index_file.as_posix())
     return {"message": f"{settings.APP_NAME} API Running. Visit /docs"}
 
 

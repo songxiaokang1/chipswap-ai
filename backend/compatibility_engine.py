@@ -11,6 +11,7 @@ from typing import Any
 
 import httpx
 import openpyxl
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from backend.ca_zdsa_engine import RULE_ENGINE_VERSION, run_ca_zdsa_verification
@@ -116,17 +117,52 @@ def parse_unit_float(raw: str, kind: str, field_name: str, errors: list[str]) ->
     return val
 
 
+def escape_like_literal(text: str) -> str:
+    """转义 SQL LIKE 通配符 (\\, %, _)，防止用户输入被当作通配符误匹配无关器件"""
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def match_component_by_mpn(db: Session, raw_mpn: str) -> tuple[Component | None, list[str]]:
+    """严格精确匹配优先（禁用通配符），其次转义后安全前缀匹配"""
+    q = (raw_mpn or "").strip()
+    if not q:
+        return None, []
+    exact = db.query(Component).filter(func.lower(Component.mpn) == q.lower()).first()
+    if exact:
+        return exact, []
+    # 拒绝纯通配符或过短字符串触发大范围前缀匹配
+    if len(q) < 3 or set(q).issubset({"%", "_", "*", "?"}):
+        return None, []
+    escaped_prefix = escape_like_literal(q.lower()) + "%"
+    prefix_hits = (
+        db.query(Component)
+        .filter(func.lower(Component.mpn).like(escaped_prefix, escape="\\"))
+        .all()
+    )
+    if len(prefix_hits) == 1:
+        return prefix_hits[0], []
+    if len(prefix_hits) > 1:
+        return None, [h.mpn for h in prefix_hits]
+    return None, []
+
+
 def parse_quantity(raw: str, errors: list[str]) -> int:
-    s = str(raw or "1").strip()
+    s = str(raw if raw is not None else "1").strip()
+    if s == "":
+        return 1
     if re.match(r"^[+-]?(?:inf|infinity|nan)$", s, re.IGNORECASE):
         errors.append(f"数量 Quantity='{s}' 非法")
         return 1
+    # 仅允许正整数文本（兼容 Excel 整数单元格读出的 '3.0'，严格拒绝 '1.5' 等小数）
+    if not re.match(r"^\+?\d+(?:\.0+)?$", s):
+        errors.append(f"数量 Quantity='{s}' 必须为正整数（禁止小数或负数）")
+        return 1
     try:
-        fval = float(s)
-        if not math.isfinite(fval) or fval <= 0 or fval > 1_000_000:
-            errors.append(f"数量 Quantity='{s}' 超出合法正整数范围")
+        ival = int(s.split(".", 1)[0])
+        if ival <= 0 or ival > 1_000_000:
+            errors.append(f"数量 Quantity='{s}' 超出合法正整数范围 (1..1000000)")
             return 1
-        return max(1, int(round(fval)))
+        return ival
     except (ValueError, OverflowError):
         errors.append(f"数量 Quantity='{s}' 无法解析为整数")
         return 1
@@ -673,6 +709,7 @@ def audit_bom(
     norm_pkg_pref = normalize_package_preference(package_preference)
 
     results: list[dict[str, Any]] = []
+    input_errors_summary: list[dict[str, Any]] = []
     green_c = yellow_c = red_c = review_c = unmatched_c = adopted_c = 0
     eco_patch_total = 0
     cost_before = 0.0
@@ -682,15 +719,18 @@ def audit_bom(
     cache_hits_in_run = 0
 
     for item in bom_items:
+        row_errs = list(item.get("input_errors") or [])
+        if row_errs:
+            input_errors_summary.append(
+                {
+                    "row_number": item.get("row_number"),
+                    "designator": item.get("designator", ""),
+                    "mpn": item.get("mpn", ""),
+                    "errors": row_errs,
+                }
+            )
         mpn_query = item["mpn"].strip()
-        orig = db.query(Component).filter(Component.mpn.ilike(mpn_query)).first()
-        ambiguous_matches: list[str] = []
-        if not orig:
-            prefix_hits = db.query(Component).filter(Component.mpn.ilike(f"{mpn_query}%")).all()
-            if len(prefix_hits) == 1:
-                orig = prefix_hits[0]
-            elif len(prefix_hits) > 1:
-                ambiguous_matches = [h.mpn for h in prefix_hits]
+        orig, ambiguous_matches = match_component_by_mpn(db, mpn_query)
 
         if ambiguous_matches:
             review_c += 1
@@ -837,6 +877,8 @@ def audit_bom(
         "elapsed_ms": elapsed_ms,
         "cache_hits_in_run": cache_hits_in_run,
         "cache_stats": cache.stats(),
+        "input_errors_count": len(input_errors_summary),
+        "input_errors_summary": input_errors_summary,
         "items": results,
     }
 

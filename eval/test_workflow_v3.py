@@ -395,7 +395,82 @@ def run_all_tests() -> None:
         )
         print("  [WF-PASS] 07-EXPORT 双 Sheet 导出合法 .xlsx，新增封装/待测列且双表公式注入防线通过")
 
-    print("================ 三步式工作流 v3.0 验收完成: 7/7 PASS ================")
+        # 8. 静态审查缺陷专项回归（通配符防误匹配 + 小数数量拦截 + input_errors_summary + 源码防暴露 + 多页PDF + 限流）
+        from backend.config import DATASHEET_DIR
+        from backend.security import rate_limiter
+        from backend.workflow_engine import _coerce_positive_int
+
+        # 8a. SQL LIKE 通配符不可误匹配
+        r_wild = client.post(
+            "/api/workflow/audit-confirmed",
+            json={
+                "items": [
+                    {"designator": "U1", "mpn": "%", "quantity": 1, "subcircuit": {}},
+                    {"designator": "U2", "mpn": "AMS1117_3.3", "quantity": 1, "subcircuit": {}},
+                ],
+                "mod_tolerance": "L0",
+            },
+        )
+        assert_true(r_wild.status_code == 200, f"通配符请求异常: {r_wild.text}")
+        wild_items = r_wild.json()["items"]
+        assert_true(
+            wild_items[0]["best_status"] == "UNMATCHED" and wild_items[1]["best_status"] == "UNMATCHED",
+            f"SQL 通配符发生误匹配: {[(x['bom_item']['mpn'], x['best_status']) for x in wild_items]}",
+        )
+
+        # 8b. BOM 小数数量拒绝 + 顶层 input_errors_summary 暴露
+        frac_bom = b"Designator,MPN,Package,Quantity,Design_Vin_Max\nU1,AMS1117-3.3,SOT-223,1.5,5.0\n"
+        r_frac = client.post("/api/bom/audit", files={"file": ("frac.csv", frac_bom, "text/csv")})
+        assert_true(r_frac.status_code == 200, f"小数数量 BOM 请求失败: {r_frac.text}")
+        d_frac = r_frac.json()
+        assert_true(
+            d_frac["input_errors_count"] == 1
+            and any("正整数" in e for e in d_frac["input_errors_summary"][0]["errors"]),
+            f"小数数量未在 input_errors_summary 中阻断暴露: {d_frac.get('input_errors_summary')}",
+        )
+        assert_true(d_frac["items"][0]["adopted"] is False, "存在小数数量错误的行严禁自动采纳")
+
+        # 8c. MaaS 异常 quantity 防 500
+        assert_true(_coerce_positive_int("unknown") == 1, "异常字符串 quantity 未安全降级")
+        assert_true(_coerce_positive_int("1.5") == 1, "小数 quantity 未安全降级")
+        assert_true(_coerce_positive_int({"bad": 1}) == 1, "异常对象 quantity 未安全降级")
+        assert_true(_coerce_positive_int("4.0") == 4 and _coerce_positive_int(3) == 3, "合法整数 quantity 解析异常")
+
+        # 8d. /static 不再暴露前端源码目录
+        r_src = client.get("/static/src/App.tsx")
+        r_pkg = client.get("/static/package.json")
+        assert_true(r_src.status_code == 404 and r_pkg.status_code == 404, f"前端源码仍被暴露: {r_src.status_code}/{r_pkg.status_code}")
+
+        # 8e. 多页 PDF 预筛支持 page 参数与越界拦截
+        sample_pdf = (DATASHEET_DIR / "AMS1117-3_3.pdf").read_bytes()
+        r_pdf2 = client.post(
+            "/api/workflow/prescreen",
+            files={"file": ("sch.pdf", sample_pdf, "application/pdf")},
+            data={"page": "2"},
+        )
+        assert_true(r_pdf2.status_code == 200 and r_pdf2.json()["pdf_page_scanned"] == 2 and r_pdf2.json()["pdf_total_pages"] == 3, f"PDF 多页参数异常: {r_pdf2.text}")
+        r_pdf_oob = client.post(
+            "/api/workflow/prescreen",
+            files={"file": ("sch.pdf", sample_pdf, "application/pdf")},
+            data={"page": "9"},
+        )
+        assert_true(r_pdf_oob.status_code == 400, f"PDF 越界页码应返回 400: {r_pdf_oob.status_code}")
+
+        # 8f. 速率限制器 429 校验（临时调低阈值测完即恢复）
+        orig_lim = settings.RATE_LIMIT_PRESCREEN_PER_MIN
+        settings.RATE_LIMIT_PRESCREEN_PER_MIN = 2
+        rate_limiter.reset()
+        try:
+            r1 = client.post("/api/workflow/prescreen", data={"demo": "true"})
+            r2 = client.post("/api/workflow/prescreen", data={"demo": "true"})
+            r3 = client.post("/api/workflow/prescreen", data={"demo": "true"})
+            assert_true(r1.status_code == 200 and r2.status_code == 200 and r3.status_code == 429, f"限流未生效: {r1.status_code}/{r2.status_code}/{r3.status_code}")
+        finally:
+            settings.RATE_LIMIT_PRESCREEN_PER_MIN = orig_lim
+            rate_limiter.reset()
+        print("  [WF-PASS] 08-HARDEN SQL通配符防误匹配 + 小数数量拦截 + input_errors汇总 + 源码防暴露 + 多页PDF + 429限流全部通过")
+
+    print("================ 三步式工作流 v3.0 验收完成: 8/8 PASS ================")
 
 
 if __name__ == "__main__":

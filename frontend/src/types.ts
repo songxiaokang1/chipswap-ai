@@ -287,6 +287,13 @@ export interface ConfirmedAuditResponse {
   cost_saving_pct: number;
   elapsed_ms: number;
   cache_hits_in_run: number;
+  input_errors_count?: number;
+  input_errors_summary?: Array<{
+    row_number?: number;
+    designator: string;
+    mpn: string;
+    errors: string[];
+  }>;
   items: AuditEntry[];
 }
 

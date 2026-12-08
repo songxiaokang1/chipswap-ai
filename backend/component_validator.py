@@ -184,19 +184,62 @@ def validate_component_record(
 
         for sp in specs:
             if isinstance(sp, (list, tuple)):
-                key, vtext, pg, kw = str(sp[0]), str(sp[3]), int(sp[6]), str(sp[8])
+                key, vtext, pg, snippet, kw = str(sp[0]), str(sp[3]), int(sp[6]), str(sp[7]), str(sp[8])
             else:
                 key = str(sp["param_key"])
                 vtext = str(sp.get("value_text") or "")
                 pg = int(sp.get("page_number") or 1)
+                snippet = str(sp.get("evidence_snippet") or "")
                 kw = str(sp.get("highlight_keyword") or vtext)
             if pg < 1 or pg > total_pages:
                 hard_errors.append(f"参数 {key} 溯源页码 P.{pg} 越界 (PDF 共 {total_pages} 页)")
                 continue
             txt = page_texts[pg]
+            norm_txt = " ".join(txt.lower().split())
             probe = kw.strip() or vtext.strip()
-            if probe and (probe.lower() not in txt.lower() and vtext.strip().lower() not in txt.lower()):
+            val_hit = bool(probe and (probe.lower() in txt.lower() or vtext.strip().lower() in txt.lower()))
+            if not val_hit:
                 warnings.append(f"参数 {key} 数值 '{probe}' 未在 PDF 第 {pg} 页原文文本中直接命中，需人工复核")
+                continue
+
+            # 进一步验证参数与数值的上下文关联（防页面无关数字误匹配）
+            norm_snip = " ".join(snippet.lower().split())
+            snippet_hit = bool(norm_snip and len(norm_snip) >= 8 and norm_snip[:36] in norm_txt)
+            if not snippet_hit:
+                # 若未提供完整可匹配的原文句段，则要求参数键或其语义锚词与数值出现在同一行或相邻窗口
+                anchor_map = {
+                    "vin_min": ("vin", "input", "supply", "vdd"),
+                    "vin_max": ("vin", "input", "supply", "vdd"),
+                    "vin_abs_max": ("abs", "maximum", "vin", "input", "supply"),
+                    "vout": ("vout", "output"),
+                    "vref": ("vref", "vfb", "vsense", "reference", "feedback"),
+                    "vref_tol_pct": ("tol", "accuracy", "reference", "vref", "vsense"),
+                    "iout_max": ("iout", "current", "load"),
+                    "dropout_v": ("dropout",),
+                    "fsw": ("freq", "fsw", "oscillator", "khz", "mhz"),
+                    "en_active_high": ("en", "on/off", "enable", "active"),
+                    "en_vmax": ("en", "on/off", "enable", "ena"),
+                    "r_theta_ja": ("theta", "thermal", "rθja", "°c/w"),
+                    "cout_mlcc_ok": ("mlcc", "ceramic", "esr", "tantalum", "capacitor"),
+                    "temp_min": ("temp", "operating", "ambient", "junction"),
+                    "temp_max": ("temp", "operating", "ambient", "junction"),
+                    "tj_max": ("tj", "junction", "maximum"),
+                }
+                anchors = (key.lower(),) + anchor_map.get(key.lower(), ())
+                lines = [ln.lower() for ln in txt.splitlines() if ln.strip()]
+                bound_hit = False
+                p_low = probe.lower()
+                v_low = vtext.strip().lower()
+                for idx_l, ln in enumerate(lines):
+                    if (p_low and p_low in ln) or (v_low and v_low in ln):
+                        window = " ".join(lines[max(0, idx_l - 1) : min(len(lines), idx_l + 2)])
+                        if any(a in window for a in anchors):
+                            bound_hit = True
+                            break
+                if not bound_hit:
+                    warnings.append(
+                        f"参数 {key} 数值 '{probe}' 虽在 P.{pg} 出现，但未与参数语义上下文关联命中，需人工复核"
+                    )
 
         for p in pinouts:
             if isinstance(p, (list, tuple)):
