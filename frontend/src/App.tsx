@@ -127,7 +127,7 @@ function buildDefaultEvidence(cand: CandidateEvaluation | null): PdfEvidenceFocu
       pdf: keyParam.cand.pdf || cand.cand_pdf,
       page: keyParam.cand.page || 2,
       keyword: keyParam.cand.keyword || keyParam.cand.value,
-      title: keyParam.param_label,
+      title: keyParam.param_key,
       valueText: keyParam.cand.value,
       snippet: keyParam.cand.snippet,
       side: "cand",
@@ -156,7 +156,6 @@ export default function App() {
 
   const [items, setItems] = useState<WorkingItem[]>([]);
   const [activeUid, setActiveUid] = useState("");
-  const [filteredPassiveCount, setFilteredPassiveCount] = useState(0);
   const [lastPdfFile, setLastPdfFile] = useState<File | null>(null);
   const [pdfPageInfo, setPdfPageInfo] = useState<{ current: number; total: number } | null>(null);
 
@@ -281,7 +280,6 @@ export default function App() {
         setAvailablePackages(schema.available_packages);
         const mapped = dtoToWorkingItems(demoPre.detected_items);
         setItems(mapped);
-        setFilteredPassiveCount(demoPre.filtered_passive_count ?? 0);
         const u2 = mapped.find((m) => m.mpn === "MP2359DJ-LF-Z") ?? mapped[0];
         if (u2) setActiveUid(u2.uid);
         await executeAudit(
@@ -357,7 +355,6 @@ export default function App() {
       };
       setItems([singleItem]);
       setActiveUid(singleItem.uid);
-      setFilteredPassiveCount(0);
     } catch (err) {
       setNotice({
         tone: "error",
@@ -375,12 +372,10 @@ export default function App() {
       setEntryMode("prescreen");
       setSourceLabel("工业控制板演示 BOM");
       setItems(mapped);
-      setFilteredPassiveCount(res.filtered_passive_count ?? 0);
       setLastPdfFile(null);
       setPdfPageInfo(null);
       const u2 = mapped.find((m) => m.mpn === "MP2359DJ-LF-Z") ?? mapped[0];
       if (u2) setActiveUid(u2.uid);
-      setNotice({ tone: "info", text: res.message });
     } catch (err) {
       setNotice({
         tone: "error",
@@ -423,9 +418,7 @@ export default function App() {
       }
       const mapped = dtoToWorkingItems(res.detected_items);
       setItems(mapped);
-      setFilteredPassiveCount(res.filtered_passive_count ?? 0);
       if (mapped[0]) setActiveUid(mapped[0].uid);
-      setNotice({ tone: "info", text: res.message });
     } catch (err) {
       setNotice({
         tone: "error",
@@ -625,13 +618,8 @@ export default function App() {
 
       <main className="page-shell">
         <StepHeader
-          activeDesignator={activeItem?.designator || "U1"}
-          activeMpn={activeItem?.mpn || ""}
-          sourceLabel={sourceLabel}
           hasAuditResult={Boolean(auditResult)}
           auditId={auditResult?.audit_id ?? null}
-          elapsedMs={auditResult?.elapsed_ms ?? null}
-          costSavingPct={auditResult?.cost_saving_pct ?? null}
         />
 
         {notice ? (
@@ -654,7 +642,6 @@ export default function App() {
             activeUid={activeItem?.uid ?? ""}
             onSelectItem={handleSelectItem}
             onToggleItemChecked={handleToggleItemChecked}
-            filteredPassiveCount={filteredPassiveCount}
             onLoadDemoPrescreen={handleLoadDemoPrescreen}
             onUploadPrescreenFile={handleUploadPrescreenFile}
             pdfPageInfo={pdfPageInfo}

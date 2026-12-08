@@ -47,26 +47,19 @@ export const EvidencePanel = memo(function EvidencePanel({
         ) : null}
       </div>
 
-      {/* Datasheet 原文高亮溯源 */}
-      <div className="section-subhead" style={{ marginTop: 2 }}>
-        <span>Datasheet 原文高亮溯源</span>
-        <small className="tabular">Page {activePage} / 3</small>
-      </div>
-
       {focus ? (
         <div className="evidence-summary-box">
-          <div className="evidence-summary-kicker">正在查看 · {focus.title}</div>
-          <div className="evidence-summary-val tabular">{focus.valueText}</div>
+          <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 8 }}>
+            <span className="mono" style={{ fontSize: 12, fontWeight: 600, color: "var(--ink-2)" }}>
+              {focus.title}
+            </span>
+            <span className="evidence-summary-val mono" style={{ marginTop: 0 }}>
+              {focus.valueText}
+            </span>
+          </div>
           {focus.snippet ? <div className="evidence-summary-snippet">{focus.snippet}</div> : null}
         </div>
-      ) : (
-        <div className="evidence-summary-box">
-          <div className="evidence-summary-kicker">原文溯源就绪</div>
-          <div className="evidence-summary-snippet">
-            点击中栏任意物理验算行或引脚行，可实时高亮对应 Datasheet 页码。
-          </div>
-        </div>
-      )}
+      ) : null}
 
       {activePdf ? (
         <div className="pdf-frame">
@@ -121,13 +114,9 @@ export const EvidencePanel = memo(function EvidencePanel({
         </div>
       ) : null}
 
-      {/* ECO 分压示意 / 静态边界说明 */}
+      {/* ECO 分压示意 / 静态边界标签 */}
       {hasFbEco && candidate ? (
         <div className="topology-card">
-          <div className="section-subhead" style={{ marginTop: 0, marginBottom: 6 }}>
-            <span>反馈分压 · ECO 部位</span>
-            <small>E96 1% 最坏容差复验</small>
-          </div>
           <div
             className="mono"
             style={{
@@ -136,10 +125,7 @@ export const EvidencePanel = memo(function EvidencePanel({
               justifyContent: "space-between",
               gap: 6,
               fontSize: 11.5,
-              padding: "6px 8px",
-              borderRadius: 8,
-              background: "rgba(255,255,255,0.85)",
-              border: "1px solid var(--hairline)",
+              padding: "4px 6px",
             }}
           >
             <span>VOUT</span>
@@ -147,7 +133,7 @@ export const EvidencePanel = memo(function EvidencePanel({
             <span className="micro-badge amber" style={{ borderRadius: 6 }}>
               Rtop ECO
             </span>
-            <span style={{ color: "var(--accent)", fontWeight: 600 }}>FB</span>
+            <span style={{ color: "var(--cobalt)", fontWeight: 600 }}>FB</span>
             <span className="micro-badge" style={{ borderRadius: 6 }}>
               Rbot 保持
             </span>
@@ -157,9 +143,8 @@ export const EvidencePanel = memo(function EvidencePanel({
         </div>
       ) : scope ? (
         <div className="topology-card">
-          <div className="section-subhead" style={{ marginTop: 0, marginBottom: 5 }}>
+          <div className="section-subhead" style={{ marginTop: 0, marginBottom: 6 }}>
             <span>已覆盖静态物理边界</span>
-            <small>{scope.covered.length} 维校验</small>
           </div>
           <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
             {scope.covered.map((item) => (
@@ -171,11 +156,11 @@ export const EvidencePanel = memo(function EvidencePanel({
         </div>
       ) : null}
 
-      {/* 动态特性与仿真待实测清单 */}
+      {/* 动态特性与仿真待实测清单（极简无小字，原因悬停展示） */}
       <div className="section-subhead">
         <span>动态特性与仿真待实测清单</span>
         <small className="tabular">
-          {doneCount} / {benchList.length} 完成
+          {doneCount} / {benchList.length}
         </small>
       </div>
 
@@ -185,34 +170,23 @@ export const EvidencePanel = memo(function EvidencePanel({
             const key = `${candidate.cand_mpn}:${item.id}`;
             const checked = checkedBenchIds.has(key);
             return (
-              <label key={item.id} className={`bench-item${checked ? " checked" : ""}`}>
+              <label
+                key={item.id}
+                className={`bench-item${checked ? " checked" : ""}`}
+                title={item.reason}
+              >
                 <input
                   type="checkbox"
                   className="item-check"
-                  style={{ marginTop: 2 }}
                   checked={checked}
                   onChange={() => onToggleBenchItem(key)}
                 />
-                <div style={{ flex: 1 }}>
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                    <span className="bench-title">{item.title}</span>
-                    <span className={`micro-badge ${item.priority === "HIGH" ? "amber" : ""}`} style={{ fontSize: 10, padding: "1px 6px" }}>
-                      {item.priority}
-                    </span>
-                  </div>
-                  <div className="bench-reason">{item.reason}</div>
-                </div>
+                <span className="bench-title">{item.title}</span>
               </label>
             );
           })}
         </div>
-      ) : (
-        <div className="evidence-summary-snippet">完成预审后将按器件品类与热裕度自动生成针对性台架必测项。</div>
-      )}
-
-      <div className="scope-footnote">
-        {scope?.label || "静态物理边界预审（不替代 SPICE 动态仿真与实板测试）"}
-      </div>
+      ) : null}
     </aside>
   );
 });

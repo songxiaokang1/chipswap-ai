@@ -20,7 +20,6 @@ interface ConditionPanelProps {
   activeUid: string;
   onSelectItem: (uid: string) => void;
   onToggleItemChecked: (uid: string) => void;
-  filteredPassiveCount: number;
   onLoadDemoPrescreen: () => void;
   onUploadPrescreenFile: (file: File) => void;
   pdfPageInfo: { current: number; total: number } | null;
@@ -56,16 +55,16 @@ const TOLERANCE_OPTIONS: ReadonlyArray<{ key: ModTolerance; label: string }> = [
 
 function shortFieldLabel(key: string, fallback: string): string {
   const map: Record<string, string> = {
-    design_vin_max: "输入电压 Vin",
-    vout_target: "目标输出 Vout",
-    iload_a: "负载电流 Iload",
-    rtop_kohm: "上分压 Rtop",
-    rbot_kohm: "下分压 Rbot",
-    en_net: "使能网络 EN",
-    inductor_uh: "功率电感 L",
-    cout_type: "输出电容 Cout",
-    mcu_io_v: "MCU 电平 IO",
-    tamb_c: "环境温度 Tamb",
+    design_vin_max: "Vin",
+    vout_target: "Vout",
+    iload_a: "Iload",
+    rtop_kohm: "Rtop",
+    rbot_kohm: "Rbot",
+    en_net: "EN",
+    inductor_uh: "L",
+    cout_type: "Cout",
+    mcu_io_v: "MCU IO",
+    tamb_c: "Tamb",
   };
   return map[key] ?? fallback.replace(/\s+[A-Za-z_]+$/, "");
 }
@@ -80,7 +79,6 @@ export const ConditionPanel = memo(function ConditionPanel({
   activeUid,
   onSelectItem,
   onToggleItemChecked,
-  filteredPassiveCount,
   onLoadDemoPrescreen,
   onUploadPrescreenFile,
   pdfPageInfo,
@@ -254,10 +252,6 @@ export const ConditionPanel = memo(function ConditionPanel({
 
           <div className="section-subhead">
             <span>待替原件</span>
-            <small className="tabular">
-              已筛 {items.length} 颗 IC
-              {filteredPassiveCount > 0 ? ` · 过滤 ${filteredPassiveCount} 无源` : ""}
-            </small>
           </div>
 
           <div className="item-list" role="listbox" aria-label="待替原件列表">
@@ -294,7 +288,7 @@ export const ConditionPanel = memo(function ConditionPanel({
         <div>
           <div className="section-subhead">
             <span>{activeItem.designator} 局部电路工况</span>
-            <small>{missingCount > 0 ? `${missingCount} 项待补` : "仅标异常项"}</small>
+            {missingCount > 0 ? <small style={{ color: "var(--amber)" }}>{missingCount} 项必填</small> : null}
           </div>
 
           <div className="cond-grid">
@@ -420,12 +414,6 @@ export const ConditionPanel = memo(function ConditionPanel({
       </div>
 
       <div className="panel-footer-action">
-        <div className="footer-hint tabular">
-          <span>
-            {missingCount > 0 ? `当前器件尚缺 ${missingCount} 项必填` : "工况参数已就绪"}
-          </span>
-          <span>待审 {entryMode === "single" ? 1 : selectedCount} 颗</span>
-        </div>
         <button
           type="button"
           className="btn btn-primary btn-full"

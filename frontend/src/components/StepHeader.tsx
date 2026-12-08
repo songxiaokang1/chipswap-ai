@@ -2,46 +2,17 @@ import { memo } from "react";
 import { CheckIcon, DownloadIcon } from "./Icons";
 
 interface StepHeaderProps {
-  activeDesignator: string;
-  activeMpn: string;
-  sourceLabel: string;
   hasAuditResult: boolean;
   auditId: number | null;
-  elapsedMs: number | null;
-  costSavingPct: number | null;
 }
 
 export const StepHeader = memo(function StepHeader({
-  activeDesignator,
-  activeMpn,
-  sourceLabel,
   hasAuditResult,
   auditId,
-  elapsedMs,
-  costSavingPct,
 }: StepHeaderProps) {
   return (
     <div className="step-header">
-      <div className="title-row">
-        <h1 className="page-title">芯片替代预审</h1>
-        <div className="page-subtitle tabular">
-          {activeMpn ? (
-            <>
-              <strong>
-                {activeDesignator} · {activeMpn}
-              </strong>
-              {" · "}
-              {sourceLabel}
-            </>
-          ) : (
-            sourceLabel
-          )}
-          {hasAuditResult && elapsedMs !== null ? ` · ${elapsedMs} ms` : ""}
-          {hasAuditResult && costSavingPct !== null && costSavingPct > 0
-            ? ` · 预估降本 ${costSavingPct}%`
-            : ""}
-        </div>
-      </div>
+      <h1 className="page-title">芯片替代预审</h1>
 
       <div className="stepper-wrap">
         <div className="stepper" aria-label="三步式预审流程">

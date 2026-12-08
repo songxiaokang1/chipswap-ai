@@ -103,7 +103,7 @@ export const AuditResultPanel = memo(function AuditResultPanel({
         pdf: matchedParam.cand.pdf || cand.cand_pdf,
         page: matchedParam.cand.page || 2,
         keyword: matchedParam.cand.keyword || matchedParam.cand.value,
-        title: `${chk.dimension} · ${matchedParam.param_label}`,
+        title: matchedParam.param_key,
         valueText: matchedParam.cand.value,
         snippet: matchedParam.cand.snippet || chk.detail,
         side: "cand",
@@ -120,14 +120,6 @@ export const AuditResultPanel = memo(function AuditResultPanel({
       });
     }
   };
-
-  const ecoCount = cand ? cand.eco_patches.length : 0;
-  const passCount = cand
-    ? cand.subcircuit_checks.filter((c) => c.status === "GREEN").length
-    : 0;
-  const matchedPinCount = cand
-    ? cand.pin_comparisons.filter((p) => p.status === "GREEN").length
-    : 0;
 
   return (
     <section className="glass-panel panel-enter" aria-label="候选与预审结论">
@@ -175,26 +167,14 @@ export const AuditResultPanel = memo(function AuditResultPanel({
                   onClick={() => onSelectCandidate(c.cand_mpn)}
                 >
                   <div className="cand-card-top">
-                    <div>
-                      <span className="cand-name">{c.cand_mpn}</span>
-                      <span className="cand-pkg mono">{c.cand_package}</span>
-                    </div>
-                    <span
-                      style={{
-                        fontSize: 11,
-                        fontWeight: isSelected ? 650 : 500,
-                        color: isSelected ? "var(--cobalt)" : "var(--ink-3)",
-                      }}
-                    >
-                      {isSelected ? "● 当前查看" : "○ 备选"}
-                    </span>
-                  </div>
-
-                  <div className="cand-card-bottom tabular">
+                    <span className="cand-name">{c.cand_mpn}</span>
                     <span className={`micro-badge ${badgeTone}`}>
                       <span className={`dot ${statusDotClass(c.status)}`} />
                       {statusLabel(c.status, c.mod_code)}
                     </span>
+                  </div>
+
+                  <div className="cand-card-bottom tabular">
                     <span className="cand-metrics">
                       <span>
                         降本
@@ -253,10 +233,6 @@ export const AuditResultPanel = memo(function AuditResultPanel({
           {/* 无外框 Hairline CA-ZDSA 静态物理边界验算表 */}
           <div className="data-section-head">
             <h3>CA-ZDSA 静态物理边界验算</h3>
-            <span className="tabular">
-              {ecoCount > 0 ? `${ecoCount} 项 ECO · ` : ""}
-              {passCount} / {cand.subcircuit_checks.length} 项直通
-            </span>
           </div>
 
           <div className="clean-table-wrap">
@@ -277,16 +253,12 @@ export const AuditResultPanel = memo(function AuditResultPanel({
                       key={chk.rule_id}
                       className={isFocused ? "row-highlight" : undefined}
                       onClick={() => triggerCheckEvidence(chk)}
+                      title={chk.detail}
                       style={{ cursor: "pointer" }}
                     >
                       <td style={{ fontWeight: 600, whiteSpace: "nowrap" }}>{chk.dimension}</td>
-                      <td>
-                        <div className="tabular" style={{ color: "var(--ink-2)" }}>
-                          {chk.result}
-                        </div>
-                        <div style={{ fontSize: 11, color: "var(--ink-3)", marginTop: 1 }}>
-                          {chk.detail}
-                        </div>
+                      <td className="tabular" style={{ color: "var(--ink-2)" }}>
+                        {chk.result}
                       </td>
                       <td>
                         <span className={`status-pill ${chk.status}`}>
@@ -323,9 +295,6 @@ export const AuditResultPanel = memo(function AuditResultPanel({
           <div className="pin-section-divider">
             <div className="data-section-head" style={{ marginTop: 0 }}>
               <h3>Pin-to-Pin 引脚核查</h3>
-              <span className="tabular">
-                {matchedPinCount} / {cand.pin_comparisons.length} 全引脚对应
-              </span>
             </div>
 
             <div className="clean-table-wrap">
