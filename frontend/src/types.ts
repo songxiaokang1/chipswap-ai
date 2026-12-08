@@ -125,6 +125,8 @@ export interface PrescreenResponse {
   total_rows_scanned?: number;
   filtered_passive_count?: number;
   filtered_designators?: string[];
+  pdf_page_scanned?: number | null;
+  pdf_total_pages?: number | null;
   detected_items: PrescreenItemDto[];
   message: string;
 }

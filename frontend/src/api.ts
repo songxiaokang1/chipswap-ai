@@ -65,9 +65,10 @@ export async function prescreenDemo(): Promise<PrescreenResponse> {
   return parseJson<PrescreenResponse>(res);
 }
 
-export async function prescreenFile(file: File): Promise<PrescreenResponse> {
+export async function prescreenFile(file: File, page = 1): Promise<PrescreenResponse> {
   const fd = new FormData();
   fd.append("file", file);
+  fd.append("page", String(page));
   const res = await fetch("/api/workflow/prescreen", { method: "POST", body: fd });
   return parseJson<PrescreenResponse>(res);
 }

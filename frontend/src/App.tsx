@@ -157,6 +157,8 @@ export default function App() {
   const [items, setItems] = useState<WorkingItem[]>([]);
   const [activeUid, setActiveUid] = useState("");
   const [filteredPassiveCount, setFilteredPassiveCount] = useState(0);
+  const [lastPdfFile, setLastPdfFile] = useState<File | null>(null);
+  const [pdfPageInfo, setPdfPageInfo] = useState<{ current: number; total: number } | null>(null);
 
   const [packagePolicy, setPackagePolicy] = useState<PackagePolicy>("strict_same");
   const [preferredPackages, setPreferredPackages] = useState<Set<string>>(
@@ -374,6 +376,8 @@ export default function App() {
       setSourceLabel("工业控制板演示 BOM");
       setItems(mapped);
       setFilteredPassiveCount(res.filtered_passive_count ?? 0);
+      setLastPdfFile(null);
+      setPdfPageInfo(null);
       const u2 = mapped.find((m) => m.mpn === "MP2359DJ-LF-Z") ?? mapped[0];
       if (u2) setActiveUid(u2.uid);
       setNotice({ tone: "info", text: res.message });
@@ -400,12 +404,19 @@ export default function App() {
     [handleLoadDemoPrescreen, items.length, loadSingleMpnSchema, selectedSingleMpn]
   );
 
-  const handleUploadPrescreenFile = useCallback(async (file: File) => {
+  const runPrescreenFile = useCallback(async (file: File, page = 1) => {
     setPrescreenBusy(true);
     setNotice(null);
     try {
-      const res = await prescreenFile(file);
+      const res = await prescreenFile(file, page);
       setSourceLabel(file.name);
+      if (res.pdf_total_pages && res.pdf_page_scanned) {
+        setLastPdfFile(file);
+        setPdfPageInfo({ current: res.pdf_page_scanned, total: res.pdf_total_pages });
+      } else {
+        setLastPdfFile(null);
+        setPdfPageInfo(null);
+      }
       if (res.prescreen_mode === "offline_fallback" || res.detected_items.length === 0) {
         setNotice({ tone: "warn", text: res.message });
         return;
@@ -424,6 +435,22 @@ export default function App() {
       setPrescreenBusy(false);
     }
   }, []);
+
+  const handleUploadPrescreenFile = useCallback(
+    (file: File) => {
+      runPrescreenFile(file, 1);
+    },
+    [runPrescreenFile]
+  );
+
+  const handleChangePdfPrescreenPage = useCallback(
+    (page: number) => {
+      if (lastPdfFile) {
+        runPrescreenFile(lastPdfFile, page);
+      }
+    },
+    [lastPdfFile, runPrescreenFile]
+  );
 
   const handleUpdateField = useCallback((uid: string, key: string, value: string) => {
     setItems((prev) =>
@@ -630,6 +657,8 @@ export default function App() {
             filteredPassiveCount={filteredPassiveCount}
             onLoadDemoPrescreen={handleLoadDemoPrescreen}
             onUploadPrescreenFile={handleUploadPrescreenFile}
+            pdfPageInfo={pdfPageInfo}
+            onChangePdfPrescreenPage={handleChangePdfPrescreenPage}
             prescreenBusy={prescreenBusy}
             onUpdateField={handleUpdateField}
             availablePackages={availablePackages}

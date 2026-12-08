@@ -23,6 +23,8 @@ interface ConditionPanelProps {
   filteredPassiveCount: number;
   onLoadDemoPrescreen: () => void;
   onUploadPrescreenFile: (file: File) => void;
+  pdfPageInfo: { current: number; total: number } | null;
+  onChangePdfPrescreenPage: (page: number) => void;
   prescreenBusy: boolean;
   onUpdateField: (uid: string, key: string, value: string) => void;
   availablePackages: AvailablePackages;
@@ -81,6 +83,8 @@ export const ConditionPanel = memo(function ConditionPanel({
   filteredPassiveCount,
   onLoadDemoPrescreen,
   onUploadPrescreenFile,
+  pdfPageInfo,
+  onChangePdfPrescreenPage,
   prescreenBusy,
   onUpdateField,
   availablePackages,
@@ -205,6 +209,48 @@ export const ConditionPanel = memo(function ConditionPanel({
               <SparkleIcon size={13} /> {prescreenBusy ? "识别中..." : "演示板"}
             </button>
           </div>
+
+          {pdfPageInfo && pdfPageInfo.total > 1 ? (
+            <div
+              className="tabular"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                padding: "4px 8px",
+                marginBottom: 6,
+                borderRadius: 8,
+                background: "rgba(255, 255, 255, 0.56)",
+                border: "1px solid var(--line)",
+                fontSize: 11,
+                color: "var(--ink-2)",
+              }}
+            >
+              <span>
+                PDF 原理图 第 {pdfPageInfo.current} / {pdfPageInfo.total} 页
+              </span>
+              <span style={{ display: "inline-flex", gap: 4 }}>
+                <button
+                  type="button"
+                  className="locate-btn"
+                  style={{ padding: "1px 5px", fontSize: 11 }}
+                  disabled={prescreenBusy || pdfPageInfo.current <= 1}
+                  onClick={() => onChangePdfPrescreenPage(pdfPageInfo.current - 1)}
+                >
+                  上一页
+                </button>
+                <button
+                  type="button"
+                  className="locate-btn"
+                  style={{ padding: "1px 5px", fontSize: 11 }}
+                  disabled={prescreenBusy || pdfPageInfo.current >= pdfPageInfo.total}
+                  onClick={() => onChangePdfPrescreenPage(pdfPageInfo.current + 1)}
+                >
+                  下一页
+                </button>
+              </span>
+            </div>
+          ) : null}
 
           <div className="section-subhead">
             <span>待替原件</span>
