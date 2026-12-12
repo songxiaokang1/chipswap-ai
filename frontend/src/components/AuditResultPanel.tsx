@@ -11,20 +11,33 @@ import { AlertIcon, ArrowRightIcon, CheckIcon, ExternalLinkIcon, ShieldCheckIcon
 
 interface AuditResultPanelProps {
   auditSummary?: ConfirmedAuditResponse | null;
+  hideGlobalSummary?: boolean;
+  isStale?: boolean;
+  isDemoSnapshot?: boolean;
   entry: AuditEntry | null;
   selectedCandidate: CandidateEvaluation | null;
   onSelectCandidate: (candMpn: string) => void;
   modTolerance: ModTolerance;
   activeRuleId: string | null;
   onLocateEvidence: (ruleId: string | null, focus: PdfEvidenceFocus) => void;
+  onDeepVerifyLive?: (entry: AuditEntry, cand: CandidateEvaluation) => void;
+  deepVerifyBusy?: boolean;
   loading: boolean;
 }
 
 function mapRuleToParamKeys(ruleId: string): string[] {
   switch (ruleId) {
     case "R_SOA_VIN":
+      return ["vin_max", "vin_abs_max", "vin_min"];
+    case "R_SOA_VIN_MIN":
+    case "R_SOA_VIN_RANGE":
+      return ["vin_min", "vin_max"];
+    case "R_FIXED_VOUT_MATCH":
+      return ["vout", "vref"];
     case "R_TOPO_DROPOUT":
-      return ["vin_max", "vin_abs_max", "vin_min", "dropout_v"];
+      return ["dropout_v", "vin_min", "vout"];
+    case "R_SOA_ILOAD":
+      return ["iout_max"];
     case "R_FB_DIVIDER_WC":
       return ["vref", "vref_tol_pct", "vout"];
     case "R_EN_SOA":
@@ -60,21 +73,54 @@ function statusLabel(status: string, modCode: string): string {
 
 export const AuditResultPanel = memo(function AuditResultPanel({
   auditSummary,
+  hideGlobalSummary = false,
+  isStale,
+  isDemoSnapshot,
   entry,
   selectedCandidate,
   onSelectCandidate,
   modTolerance,
   activeRuleId,
   onLocateEvidence,
+  onDeepVerifyLive,
+  deepVerifyBusy = false,
   loading,
 }: AuditResultPanelProps) {
   if (loading && !entry) {
     return (
       <section className="glass-panel panel-enter" aria-label="候选与预审结论">
         <div className="panel-head">
-          <h2 className="panel-title">候选与预审结论</h2>
+          <h2 className="panel-title">
+          候选与预审结论
+          {isDemoSnapshot ? (
+            <span className="micro-badge" style={{ marginLeft: 8, fontSize: 10.5, fontWeight: 500 }}>
+              演示快照
+            </span>
+          ) : null}
+        </h2>
         </div>
         <div className="skeleton-pulse" style={{ height: 420, borderRadius: 12 }} />
+      </section>
+    );
+  }
+
+  if (isStale) {
+    return (
+      <section className="glass-panel panel-enter" aria-label="候选与预审结论">
+        <div className="panel-head">
+          <h2 className="panel-title">
+          候选与预审结论
+          {isDemoSnapshot ? (
+            <span className="micro-badge" style={{ marginLeft: 8, fontSize: 10.5, fontWeight: 500 }}>
+              演示快照
+            </span>
+          ) : null}
+        </h2>
+          <span className="micro-badge amber">待重新预审</span>
+        </div>
+        <div className="empty-placeholder">
+          当前工况、勾选器件或封装/改板策略已发生变更，上一轮结论已自动失效。请点击左下角「执行确定性物理预审」生成与当前输入一致的新结论。
+        </div>
       </section>
     );
   }
@@ -83,10 +129,19 @@ export const AuditResultPanel = memo(function AuditResultPanel({
     return (
       <section className="glass-panel panel-enter" aria-label="候选与预审结论">
         <div className="panel-head">
-          <h2 className="panel-title">候选与预审结论</h2>
+          <h2 className="panel-title">
+          候选与预审结论
+          {isDemoSnapshot ? (
+            <span className="micro-badge" style={{ marginLeft: 8, fontSize: 10.5, fontWeight: 500 }}>
+              演示快照
+            </span>
+          ) : null}
+        </h2>
         </div>
         <div className="empty-placeholder">
-          在左侧确认待替芯片工况与封装偏好后，点击「执行确定性物理预审」查看 CA-ZDSA 验算结论。
+          {auditSummary
+            ? "当前选中的位号未纳入本轮预审快照（未勾选或尚未提交），请勾选该位号后点击「执行确定性物理预审」。"
+            : "在左侧确认待替芯片工况与封装偏好后，点击「执行确定性物理预审」查看 CA-ZDSA 验算结论。"}
         </div>
       </section>
     );
@@ -110,6 +165,7 @@ export const AuditResultPanel = memo(function AuditResultPanel({
         valueText: matchedParam.cand.value,
         snippet: matchedParam.cand.snippet || chk.detail,
         side: "cand",
+        paramKey: matchedParam.param_key,
       });
     } else {
       onLocateEvidence(chk.rule_id, {
@@ -125,9 +181,16 @@ export const AuditResultPanel = memo(function AuditResultPanel({
   };
 
   return (
-    <section className="glass-panel panel-enter" aria-label="候选与预审结论">
+    <section className="surface-card delivery-main-card" aria-label="候选与预审结论">
       <div className="panel-head">
-        <h2 className="panel-title">候选与预审结论</h2>
+        <h2 className="panel-title">
+          {entry.bom_item.designator} · {entry.bom_item.mpn} 候选与预审结论
+          {isDemoSnapshot ? (
+            <span className="micro-badge" style={{ marginLeft: 8, fontSize: 10.5, fontWeight: 500 }}>
+              演示快照
+            </span>
+          ) : null}
+        </h2>
         <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
           {cand ? (
             <span className="micro-badge mono">
@@ -150,7 +213,7 @@ export const AuditResultPanel = memo(function AuditResultPanel({
         </div>
       </div>
 
-      {auditSummary && auditSummary.total_items > 1 ? (
+      {!hideGlobalSummary && auditSummary && auditSummary.total_items > 1 ? (
         <div
           className="tabular"
           style={{
@@ -273,6 +336,16 @@ export const AuditResultPanel = memo(function AuditResultPanel({
                 <span className="micro-badge red">
                   <AlertIcon size={11} /> 严禁替换
                 </span>
+              ) : cand.cand_verification_status === "PROVISIONAL_LIVE" && onDeepVerifyLive ? (
+                <button
+                  type="button"
+                  className="btn primary"
+                  style={{ fontSize: 11.5, padding: "5px 10px", whiteSpace: "nowrap" }}
+                  disabled={deepVerifyBusy}
+                  onClick={() => onDeepVerifyLive(entry, cand)}
+                >
+                  {deepVerifyBusy ? "正在拉取并解析官方 PDF..." : "拉取官方 PDF 深度核验"}
+                </button>
               ) : null}
             </div>
           )}
@@ -392,6 +465,7 @@ export const AuditResultPanel = memo(function AuditResultPanel({
                               ? "引脚功能角色完全一致，满足同构核验。"
                               : "存在引脚角色差异，请结合原厂封装图逐脚复核。",
                           side: "cand",
+                          pinNumber: pin.pin_number,
                         })
                       }
                       style={{ cursor: "pointer" }}

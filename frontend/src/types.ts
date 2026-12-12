@@ -10,15 +10,19 @@ export interface HealthResponse {
   version: string;
   database_mode: string;
   cache: {
+    backend?: string;
     mode?: string;
     hits?: number;
     misses?: number;
     hit_rate?: string;
+    hit_rate_pct?: number;
     keys?: number;
   };
   maas_enabled: boolean;
   components_count: number;
   verified_components_count: number;
+  demo_reference_components_count?: number;
+  independent_verified_components_count?: number;
 }
 
 export interface ComponentRecord {
@@ -102,6 +106,9 @@ export interface WorkingItem {
   typical_defaults?: Record<string, string | number>;
   package: string;
   quantity: number;
+  raw_quantity?: string | null;
+  row_number?: number | null;
+  input_errors?: string[];
   matched_in_db: boolean;
   matched_category: string | null;
   selected: boolean;
@@ -126,6 +133,9 @@ export interface PrescreenItemDto {
   matched_category: string | null;
   package: string;
   quantity: number;
+  raw_quantity?: string | null;
+  row_number?: number | null;
+  input_errors?: string[];
   selected_by_default: boolean;
   prefilled_subcircuit: Record<string, PrefilledField>;
   missing_required_fields: string[];
@@ -139,6 +149,13 @@ export interface PrescreenResponse {
   filtered_designators?: string[];
   pdf_page_scanned?: number | null;
   pdf_total_pages?: number | null;
+  input_errors_count?: number;
+  input_errors_summary?: Array<{
+    row_number?: number;
+    designator: string;
+    mpn: string;
+    errors: string[];
+  }>;
   detected_items: PrescreenItemDto[];
   message: string;
 }
@@ -221,6 +238,8 @@ export interface CandidateEvaluation {
   orig_package: string;
   orig_price_cny: number;
   orig_pdf: string;
+  orig_pdf_pages?: number;
+  orig_is_demo_pdf?: boolean;
   orig_pdf_url?: string;
   orig_lcsc_code?: string;
   orig_lcsc_url?: string;
@@ -229,6 +248,8 @@ export interface CandidateEvaluation {
   cand_package: string;
   cand_price_cny: number;
   cand_pdf: string;
+  cand_pdf_pages?: number;
+  cand_is_demo_pdf?: boolean;
   cand_pdf_url?: string;
   cand_lcsc_code?: string;
   cand_lcsc_url?: string;
@@ -259,7 +280,9 @@ export interface CandidateEvaluation {
 }
 
 export interface AuditEntry {
+  item_uid?: string;
   bom_item: {
+    item_uid?: string;
     designator: string;
     mpn: string;
     package: string;
@@ -327,4 +350,6 @@ export interface PdfEvidenceFocus {
   valueText: string;
   snippet: string;
   side: "cand" | "orig";
+  paramKey?: string;
+  pinNumber?: number;
 }

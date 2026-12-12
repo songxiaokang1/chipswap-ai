@@ -20,11 +20,18 @@ from sqlalchemy.orm import Session
 
 from backend.ca_zdsa_engine import RULE_ENGINE_VERSION
 from backend.cache import cache
-from backend.compatibility_engine import audit_bom, evaluate_pair, parse_bom_bytes, parse_unit_float
+from backend.compatibility_engine import (
+    audit_bom,
+    evaluate_pair,
+    get_missing_required_conditions,
+    parse_bom_bytes,
+    parse_quantity,
+    parse_unit_float,
+)
 from backend.component_validator import validate_component_record
 from backend.config import BASE_DIR, DATASHEET_DIR, settings
 from backend.database import BomAudit, Component, SessionLocal, get_db, init_db
-from backend.live_catalog import download_lcsc_datasheet_bytes
+from backend.live_catalog import download_lcsc_datasheet_bytes, lookup_live_component
 from backend.pdf_pipeline import ingest_datasheet_pdf, render_page_with_highlight
 from backend.security import (
     Actor,
@@ -37,7 +44,9 @@ from backend.security import (
 )
 from backend.seed_data import DEMO_BOM_CSV, seed_database
 from backend.workflow_engine import (
+    evaluate_package_match,
     get_condition_schema_payload,
+    normalize_enum_field,
     prescreen_bom_items,
     prescreen_schematic_bytes,
     validate_magic_header,
@@ -79,6 +88,19 @@ app.add_middleware(
 def health_check(db: Session = Depends(get_db)):
     comp_count = db.query(Component).count()
     verified_count = db.query(Component).filter(Component.verification_status == "VERIFIED").count()
+    demo_ref_count = (
+        db.query(Component)
+        .filter(Component.verified_by == "seed-demo-reference")
+        .count()
+    )
+    independent_verified_count = (
+        db.query(Component)
+        .filter(
+            Component.verification_status == "VERIFIED",
+            (Component.verified_by != "seed-demo-reference") | (Component.verified_by.is_(None)),
+        )
+        .count()
+    )
     return {
         "status": "ok",
         "app": settings.APP_NAME,
@@ -89,6 +111,8 @@ def health_check(db: Session = Depends(get_db)):
         "live_catalog_enabled": settings.LIVE_CATALOG_ENABLED,
         "components_count": comp_count,
         "verified_components_count": verified_count,
+        "demo_reference_components_count": demo_ref_count,
+        "independent_verified_components_count": independent_verified_count,
     }
 
 
@@ -199,13 +223,59 @@ def compare_two_components(
     orig_mpn: str = Query(...),
     cand_mpn: str = Query(...),
     design_vin_max: Optional[float] = Query(None),
+    design_vin_min: Optional[float] = Query(None),
+    vin_mode: Optional[str] = Query(None),
+    vout_target: Optional[float] = Query(None),
+    iload_a: Optional[float] = Query(None),
+    rtop_kohm: Optional[float] = Query(None),
+    rbot_kohm: Optional[float] = Query(None),
+    inductor_uh: Optional[float] = Query(None),
+    cout_type: Optional[str] = Query(None),
+    en_net: Optional[str] = Query(None),
+    mcu_io_v: Optional[float] = Query(None),
+    tamb_c: Optional[float] = Query(None),
     db: Session = Depends(get_db),
 ):
     orig = db.query(Component).filter(func.lower(Component.mpn) == orig_mpn.strip().lower()).first()
     cand = db.query(Component).filter(func.lower(Component.mpn) == cand_mpn.strip().lower()).first()
     if not orig or not cand:
         raise HTTPException(status_code=404, detail="原厂或国产芯片型号未在 RDS 芯片库中找到")
-    return evaluate_pair(orig, cand, design_vin_max=design_vin_max)
+
+    sub: dict[str, Any] = {}
+    for k, v in (
+        ("design_vin_max", design_vin_max),
+        ("design_vin_min", design_vin_min),
+        ("vin_mode", vin_mode),
+        ("vout_target", vout_target),
+        ("iload_a", iload_a),
+        ("rtop_kohm", rtop_kohm),
+        ("rbot_kohm", rbot_kohm),
+        ("inductor_uh", inductor_uh),
+        ("cout_type", cout_type),
+        ("en_net", en_net),
+        ("mcu_io_v", mcu_io_v),
+        ("tamb_c", tamb_c),
+    ):
+        if v is not None:
+            sub[k] = v
+
+    res = dict(evaluate_pair(orig, cand, design_vin_max=design_vin_max, subcircuit=sub))
+    # BE-02：与 BOM 流程共用同一必填工况门禁，缺少必填工况时保留参数差异但降级待复核且严禁自动采纳
+    missing_req = get_missing_required_conditions(orig.category, sub)
+    if missing_req:
+        miss_msg = f"缺少必填工况字段: {', '.join(missing_req)}（禁止自动采纳，请补全后复审）"
+        res["missing_required_fields"] = missing_req
+        res["can_adopt_zero_mod"] = False
+        res["can_adopt_max_saving"] = False
+        if res.get("status") != "RED":
+            res["status"] = "REVIEW_REQUIRED"
+        issues = list(res.get("issues") or [])
+        if miss_msg not in issues:
+            issues.insert(0, miss_msg)
+        res["issues"] = issues
+        if res.get("status") == "REVIEW_REQUIRED":
+            res["engineering_advice"] = "【待工程复核 · 禁止自动采纳】" + "；".join(issues) + "。"
+    return res
 
 
 class PackagePreferenceModel(BaseModel):
@@ -215,11 +285,14 @@ class PackagePreferenceModel(BaseModel):
 
 
 class ConfirmedItemModel(BaseModel):
+    item_uid: Optional[str] = Field(default="", max_length=128)
     designator: str = Field(default="U1", max_length=64)
     mpn: str = Field(..., min_length=1, max_length=128)
     lcsc_code: Optional[str] = Field(default="", max_length=32)
     package: Optional[str] = Field(default="", max_length=64)
     quantity: int = Field(default=1, ge=1, le=1_000_000)
+    raw_quantity: Optional[str] = Field(default=None, max_length=64)
+    input_errors: list[str] = Field(default_factory=list, max_length=32)
     subcircuit: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -245,9 +318,58 @@ def _build_optional_pkg_pref(
     }
 
 
+_REVALIDATED_ERROR_TOKENS = (
+    "Quantity",
+    "数量",
+    "Design_Vin_Max",
+    "最高输入电压",
+    "Design_Vin_Min",
+    "最低输入电压",
+    "Vout_Target",
+    "目标输出电压",
+    "Iload_A",
+    "负载电流",
+    "Rtop_kohm",
+    "Rbot_kohm",
+    "反馈下分压电阻",
+    "Inductor_uH",
+    "Tamb_C",
+    "MCU_IO_V",
+    "vin_mode",
+    "输入电压模式",
+    "波动输入模式",
+    "Cout_Type",
+    "输出电容类型",
+    "EN_Net",
+    "使能连接网络",
+)
+
+
 def _normalize_confirmed_item(idx: int, item: ConfirmedItemModel) -> dict[str, Any]:
     sub = item.subcircuit or {}
-    row_errors: list[str] = []
+    # BE-04：凡属于下方会按当前值完整重校验的字段，其历史导入错误由本次重校验结果权威替代；仅保留其他独立导入错误
+    row_errors: list[str] = [
+        str(e)
+        for e in (item.input_errors or [])
+        if str(e).strip() and not any(tok in str(e) for tok in _REVALIDATED_ERROR_TOKENS)
+    ]
+
+    # F05：复用与 BOM 粗筛完全一致的 parse_quantity 解析器，统一前导零(如 003->3)并校验与 quantity 一致性
+    resolved_qty = int(item.quantity)
+    if item.raw_quantity is not None and str(item.raw_quantity).strip() != "":
+        rq = str(item.raw_quantity).strip()
+        qty_errs: list[str] = []
+        parsed_qty = parse_quantity(rq, qty_errs)
+        if qty_errs:
+            for qe in qty_errs:
+                if qe not in row_errors:
+                    row_errors.append(qe)
+        elif parsed_qty != resolved_qty:
+            row_errors.append(
+                f"数量字段不一致：原始文本 Quantity='{rq}' 解析为 {parsed_qty}，但提交数量为 {resolved_qty}"
+            )
+        else:
+            resolved_qty = parsed_qty
 
     def _pnum(key: str, kind: str, label: str) -> Optional[float]:
         val = sub.get(key)
@@ -255,23 +377,66 @@ def _normalize_confirmed_item(idx: int, item: ConfirmedItemModel) -> dict[str, A
             return None
         return parse_unit_float(str(val), kind, label, row_errors)
 
+    vin_max = _pnum("design_vin_max", "voltage", "Design_Vin_Max")
+    vin_min = _pnum("design_vin_min", "voltage", "Design_Vin_Min")
+    vout_target = _pnum("vout_target", "voltage", "Vout_Target")
+    iload_a = _pnum("iload_a", "current", "Iload_A")
+    rtop_kohm = _pnum("rtop_kohm", "resistance_kohm", "Rtop_kohm")
+    rbot_kohm = _pnum("rbot_kohm", "resistance_kohm", "Rbot_kohm")
+
+    # F03：显式拒绝非正数电压/电阻/负电流，禁止 0V 被静默折叠回退
+    if vin_max is not None and vin_max <= 0:
+        row_errors.append(f"最高输入电压 Design_Vin_Max({vin_max}V) 必须大于 0V")
+    if vin_min is not None and vin_min <= 0:
+        row_errors.append(f"最低输入电压 Design_Vin_Min({vin_min}V) 必须大于 0V")
+    if vin_max is not None and vin_min is not None and vin_min > vin_max:
+        row_errors.append(f"最低输入电压 Design_Vin_Min({vin_min}V) 不能大于最高输入电压 Design_Vin_Max({vin_max}V)")
+    if vout_target is not None and vout_target <= 0:
+        row_errors.append(f"目标输出电压 Vout_Target({vout_target}V) 必须大于 0V")
+    if iload_a is not None and iload_a < 0:
+        row_errors.append(f"负载电流 Iload_A({iload_a}A) 不能为负数")
+    if rbot_kohm is not None and rbot_kohm <= 0:
+        row_errors.append(f"反馈下分压电阻 Rbot_kohm({rbot_kohm}kΩ) 必须大于 0")
+
+    raw_vin_mode = sub.get("vin_mode")
+    vin_mode_norm, vin_mode_err = normalize_enum_field("vin_mode", raw_vin_mode)
+    if vin_mode_err:
+        row_errors.append(vin_mode_err)
+        vin_mode = str(raw_vin_mode or "").strip().lower()
+    else:
+        vin_mode = vin_mode_norm or "fixed"
+        if vin_mode == "range" and vin_min is None:
+            row_errors.append("波动输入模式 (vin_mode=range) 必须填写最低输入电压 Design_Vin_Min，禁止以最高电压替代低压边界")
+
+    # N01：归一化中英文枚举别名并拒绝未知枚举
+    cout_norm, cout_err = normalize_enum_field("cout_type", sub.get("cout_type"))
+    if cout_err:
+        row_errors.append(cout_err)
+    en_norm, en_err = normalize_enum_field("en_net", sub.get("en_net"))
+    if en_err:
+        row_errors.append(en_err)
+
     return {
         "row_number": idx + 1,
+        "item_uid": (item.item_uid or f"{item.designator or f'U{idx + 1}'}-{item.mpn}-{idx}").strip(),
         "designator": (item.designator or f"U{idx + 1}").strip() or f"U{idx + 1}",
         "mpn": item.mpn.strip(),
         "lcsc_code": (item.lcsc_code or "").strip().upper(),
         "package": (item.package or "").strip(),
-        "quantity": int(item.quantity),
+        "quantity": resolved_qty,
+        "raw_quantity": item.raw_quantity,
         "comment": str(sub.get("comment") or "").strip(),
-        "design_vin_max": _pnum("design_vin_max", "voltage", "Design_Vin_Max"),
-        "vout_target": _pnum("vout_target", "voltage", "Vout_Target"),
-        "iload_a": _pnum("iload_a", "current", "Iload_A"),
+        "vin_mode": vin_mode,
+        "design_vin_max": vin_max,
+        "design_vin_min": vin_min,
+        "vout_target": vout_target,
+        "iload_a": iload_a,
         "tamb_c": _pnum("tamb_c", "temp", "Tamb_C"),
-        "rtop_kohm": _pnum("rtop_kohm", "resistance_kohm", "Rtop_kohm"),
-        "rbot_kohm": _pnum("rbot_kohm", "resistance_kohm", "Rbot_kohm"),
+        "rtop_kohm": rtop_kohm,
+        "rbot_kohm": rbot_kohm,
         "inductor_uh": _pnum("inductor_uh", "inductance_uh", "Inductor_uH"),
-        "cout_type": str(sub.get("cout_type") or "").strip(),
-        "en_net": str(sub.get("en_net") or "").strip(),
+        "cout_type": cout_norm,
+        "en_net": en_norm,
         "mcu_io_v": _pnum("mcu_io_v", "voltage", "MCU_IO_V"),
         "input_errors": row_errors,
     }
@@ -545,6 +710,8 @@ def export_bom_excel(
     for entry in data.get("items", []):
         bi = entry["bom_item"]
         best = entry.get("best_candidate")
+        item_errs = list(bi.get("input_errors") or [])
+        has_qty_error = bool(bi.get("has_quantity_error")) or any("Quantity" in e or "数量" in e for e in item_errs)
         if not best:
             live_orig = entry.get("live_orig") or {}
             is_already_domestic = entry.get("best_status") == "GREEN" and live_orig.get("origin_type") == "domestic"
@@ -553,20 +720,25 @@ def export_bom_excel(
                 if isinstance(live_orig.get("unit_price_cny"), (int, float))
                 else "-"
             )
+            unmatched_qty_cell: Any = (
+                f"{bi.get('raw_quantity') if bi.get('raw_quantity') not in (None, '') else bi.get('quantity', '')} (无效，未计入汇总)"
+                if has_qty_error
+                else int(bi["quantity"])
+            )
             _write_excel_row(
                 ws,
                 [
                     bi["designator"],
                     bi["mpn"],
                     bi["package"] or live_orig.get("package", ""),
-                    int(bi["quantity"]),
+                    unmatched_qty_cell,
                     orig_price_cell,
                     "沿用原件(本身国产)" if is_already_domestic else "未匹配/待复核",
                     "沿用原件" if is_already_domestic else "否",
                     "L0" if is_already_domestic else "-",
                     orig_price_cell if is_already_domestic else "-",
                     entry["best_status"],
-                    0.0 if is_already_domestic else "-",
+                    "不参与计算" if has_qty_error else (0.0 if is_already_domestic else "-"),
                     "无需替换" if is_already_domestic else "-",
                     entry.get("note", ""),
                     pkg_policy_label,
@@ -594,20 +766,31 @@ def export_bom_excel(
         bench_brief = "；".join(f"[{b.get('priority', 'MEDIUM')}] {b.get('title', '')}" for b in bench_list) or "-"
         adopt_str = "自动采纳" if entry.get("adopted") else "保留原件(需工程复核)"
 
+        # BE-05：无效数量行已排除在成本汇总外，Excel 中严禁写入可被公式误引用的数值数量或降本率
+        item_errs = list(bi.get("input_errors") or [])
+        has_qty_error = bool(bi.get("has_quantity_error")) or any("Quantity" in e or "数量" in e for e in item_errs)
+        if has_qty_error:
+            raw_q_display = str(bi.get("raw_quantity") if bi.get("raw_quantity") not in (None, "") else bi.get("quantity", ""))
+            qty_cell: Any = f"{raw_q_display} (无效，未计入汇总)"
+            saving_cell: Any = "不参与计算"
+        else:
+            qty_cell = int(bi["quantity"])
+            saving_cell = float(best["price_saving_pct"])
+
         _write_excel_row(
             ws,
             [
                 bi["designator"],
                 best["orig_mpn"],
                 best["orig_package"],
-                int(bi["quantity"]),
+                qty_cell,
                 float(best["orig_price_cny"]),
                 best["cand_mpn"],
                 adopt_str,
                 best.get("mod_code", "L0"),
                 float(best["cand_price_cny"]),
                 best["status"],
-                float(best["price_saving_pct"]),
+                saving_cell,
                 eco_text,
                 best["engineering_advice"],
                 pkg_policy_label,
@@ -709,6 +892,207 @@ async def ingest_datasheet_from_lcsc_url(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+class DeepVerifyLiveRequest(BaseModel):
+    orig_mpn: str = Field(..., min_length=1, max_length=128)
+    orig_pdf_url: Optional[str] = Field(default="", max_length=1024)
+    orig_price_cny: Optional[float] = Field(default=None, ge=0.0, le=100000.0)
+    orig_package: Optional[str] = Field(default="", max_length=64)
+    orig_category: Optional[str] = Field(default="", max_length=64)
+    cand_mpn: str = Field(..., min_length=1, max_length=128)
+    cand_pdf_url: Optional[str] = Field(default="", max_length=1024)
+    cand_price_cny: Optional[float] = Field(default=None, ge=0.0, le=100000.0)
+    cand_package: Optional[str] = Field(default="", max_length=64)
+    cand_category: Optional[str] = Field(default="", max_length=64)
+    subcircuit: dict[str, Any] = Field(default_factory=dict)
+    package_preference: Optional[PackagePreferenceModel] = None
+    audit_id: Optional[int] = Field(default=None, ge=1)
+    item_uid: Optional[str] = Field(default="", max_length=128)
+    auto_verify: bool = False
+
+
+@app.post("/api/workflow/deep-verify-live")
+async def deep_verify_live_pair(
+    payload: DeepVerifyLiveRequest,
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+):
+    """闭环升级：一键拉取库外原厂+国产官方 PDF，完成多模态解析入库并重跑 CA-ZDSA 确定性预审"""
+    actor = ensure_session_actor(request, response)
+    enforce_rate_limit(request, "deep_verify", settings.RATE_LIMIT_AUDIT_PER_MIN)
+
+    async def _ensure_component_in_db(
+        mpn: str,
+        pdf_url: str,
+        origin_type: str,
+        price_cny: Optional[float],
+        package_hint: str,
+        category_hint: str,
+    ) -> tuple[Component, str, Optional[dict[str, Any]]]:
+        comp = db.query(Component).filter(func.lower(Component.mpn) == mpn.strip().lower()).first()
+        if comp and comp.datasheet_file:
+            return comp, "existing", None
+
+        resolved_url = (pdf_url or "").strip()
+        resolved_price = price_cny
+        resolved_pkg = (package_hint or "").strip()
+        resolved_cat = (category_hint or "").strip()
+        if not resolved_url:
+            live_info = await anyio.to_thread.run_sync(lookup_live_component, mpn, "", resolved_pkg)
+            if live_info:
+                resolved_url = str(live_info.get("pdf_url") or "").strip()
+                if resolved_price is None and live_info.get("unit_price_cny") is not None:
+                    resolved_price = float(live_info["unit_price_cny"])
+                if not resolved_pkg:
+                    resolved_pkg = str(live_info.get("package") or "").strip()
+                if not resolved_cat:
+                    resolved_cat = str(live_info.get("category") or "").strip()
+
+        if not resolved_url:
+            raise HTTPException(status_code=400, detail=f"未找到 {mpn} 的立创官方 Datasheet PDF 链接，请手动上传 PDF 入库")
+
+        try:
+            pdf_bytes, pdf_name = await anyio.to_thread.run_sync(download_lcsc_datasheet_bytes, resolved_url, mpn)
+            ingest_res = await anyio.to_thread.run_sync(
+                ingest_datasheet_pdf,
+                db,
+                pdf_bytes,
+                pdf_name,
+                mpn,
+                origin_type,
+                resolved_price,
+                resolved_cat,
+                resolved_pkg,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"{mpn} 官方 PDF 深度入库失败: {exc}") from exc
+
+        comp = db.query(Component).filter(Component.id == ingest_res["component_id"]).first()
+        if not comp:
+            raise HTTPException(status_code=500, detail=f"{mpn} 入库后未能读取数据库记录")
+
+        # 仅当持有合法工程师密钥、通过四道防错闸门且解析出引脚与参数时，允许一键核验激活
+        if (
+            actor.is_engineer
+            and payload.auto_verify
+            and comp.verification_status in ("EXTRACTED_UNVERIFIED", "PENDING_REVIEW")
+            and not ingest_res.get("gate_errors")
+            and ingest_res.get("extracted_specs_count", 0) > 0
+            and ingest_res.get("extracted_pinouts_count", 0) > 0
+        ):
+            comp.verification_status = "VERIFIED"
+            comp.verified_by = "engineer-deep-verify"
+            db.commit()
+            db.refresh(comp)
+            ingest_res["verification_status"] = "VERIFIED"
+
+        return comp, "ingested", ingest_res
+
+    async with HEAVY_TASK_SEMAPHORE:
+        orig_comp, orig_state, orig_ingest = await _ensure_component_in_db(
+            payload.orig_mpn,
+            payload.orig_pdf_url or "",
+            "imported",
+            payload.orig_price_cny,
+            payload.orig_package or "",
+            payload.orig_category or "",
+        )
+        cand_comp, cand_state, cand_ingest = await _ensure_component_in_db(
+            payload.cand_mpn,
+            payload.cand_pdf_url or "",
+            "domestic",
+            payload.cand_price_cny,
+            payload.cand_package or "",
+            payload.cand_category or "",
+        )
+
+        sub = dict(payload.subcircuit or {})
+        design_vin = sub.get("design_vin_max")
+        try:
+            design_vin_f = float(design_vin) if design_vin is not None and design_vin != "" else None
+        except (TypeError, ValueError):
+            design_vin_f = None
+
+        eval_res = dict(
+            await anyio.to_thread.run_sync(
+                evaluate_pair,
+                orig_comp,
+                cand_comp,
+                design_vin_f,
+                sub,
+            )
+        )
+
+        missing_req = get_missing_required_conditions(orig_comp.category, sub)
+        if missing_req:
+            miss_msg = f"缺少必填工况字段: {', '.join(missing_req)}（禁止自动采纳，请补全后复审）"
+            eval_res["missing_required_fields"] = missing_req
+            eval_res["can_adopt_zero_mod"] = False
+            eval_res["can_adopt_max_saving"] = False
+            if eval_res.get("status") != "RED":
+                eval_res["status"] = "REVIEW_REQUIRED"
+            issues = list(eval_res.get("issues") or [])
+            if miss_msg not in issues:
+                issues.insert(0, miss_msg)
+            eval_res["issues"] = issues
+            if eval_res.get("status") == "REVIEW_REQUIRED":
+                eval_res["engineering_advice"] = "【待工程复核 · 禁止自动采纳】" + "；".join(issues) + "。"
+
+        if payload.package_preference is not None:
+            eval_res["package_match"] = evaluate_package_match(
+                orig_comp.package,
+                cand_comp.package,
+                payload.package_preference.model_dump(),
+            )
+
+        # P1-3：若传入 audit_id 且归属当前会话或工程师，同步回写 BomAudit.result_json，确保 Excel 导出与界面一致
+        persisted_audit = False
+        if payload.audit_id:
+            audit_row = db.query(BomAudit).filter(BomAudit.id == payload.audit_id).first()
+            if audit_row and (actor.is_engineer or (audit_row.owner_id and audit_row.owner_id == actor.actor_id)):
+                try:
+                    stored = json.loads(audit_row.result_json)
+                    updated = False
+                    for entry in stored.get("items") or []:
+                        e_uid = entry.get("item_uid") or (entry.get("bom_item") or {}).get("item_uid") or ""
+                        e_mpn = str((entry.get("bom_item") or {}).get("mpn") or "")
+                        if (payload.item_uid and e_uid == payload.item_uid) or (
+                            not payload.item_uid and e_mpn.lower() == payload.orig_mpn.strip().lower()
+                        ):
+                            cands = entry.get("all_candidates") or []
+                            replaced = False
+                            for i, c in enumerate(cands):
+                                if str(c.get("cand_mpn") or "").lower() == payload.cand_mpn.strip().lower():
+                                    cands[i] = eval_res
+                                    replaced = True
+                                    break
+                            if not replaced:
+                                cands.insert(0, eval_res)
+                            entry["all_candidates"] = cands
+                            if not entry.get("best_candidate") or str(entry["best_candidate"].get("cand_mpn") or "").lower() == payload.cand_mpn.strip().lower():
+                                entry["best_candidate"] = eval_res
+                                entry["best_status"] = eval_res["status"]
+                            updated = True
+                            break
+                    if updated:
+                        audit_row.result_json = json.dumps(stored, ensure_ascii=False)
+                        db.commit()
+                        persisted_audit = True
+                except Exception:
+                    pass
+
+        return {
+            "orig_status": orig_state,
+            "cand_status": cand_state,
+            "orig_ingest": orig_ingest,
+            "cand_ingest": cand_ingest,
+            "persisted_audit": persisted_audit,
+            "evaluation": eval_res,
+        }
+
+
 @app.get("/api/datasheets/render")
 async def render_datasheet_page(
     pdf: str = Query(..., description="PDF 文件名"),
@@ -720,6 +1104,8 @@ async def render_datasheet_page(
             png = await anyio.to_thread.run_sync(render_page_with_highlight, pdf, page, keyword)
         except FileNotFoundError:
             raise HTTPException(status_code=404, detail=f"未找到手册文件: {pdf}")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     return Response(content=png, media_type="image/png")
 
 

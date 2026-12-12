@@ -1,4 +1,5 @@
 import type {
+  CandidateEvaluation,
   ComponentRecord,
   ConditionSchemaResponse,
   ConfirmedAuditResponse,
@@ -75,11 +76,14 @@ export async function prescreenFile(file: File, page = 1): Promise<PrescreenResp
 
 export async function runConfirmedAudit(payload: {
   items: Array<{
+    item_uid?: string;
     designator: string;
     mpn: string;
     lcsc_code?: string;
     package: string;
     quantity: number;
+    raw_quantity?: string | null;
+    input_errors?: string[];
     subcircuit: Record<string, string | number | null>;
   }>;
   mod_tolerance: ModTolerance;
@@ -127,6 +131,50 @@ export async function ingestDatasheet(params: {
     body: fd,
   });
   return parseJson<Record<string, unknown>>(res);
+}
+
+export interface DeepVerifyLiveResponse {
+  orig_status: "existing" | "ingested";
+  cand_status: "existing" | "ingested";
+  orig_ingest?: Record<string, unknown> | null;
+  cand_ingest?: Record<string, unknown> | null;
+  evaluation: CandidateEvaluation;
+}
+
+export async function deepVerifyLivePair(
+  payload: {
+    orig_mpn: string;
+    orig_pdf_url?: string;
+    orig_price_cny?: number;
+    orig_package?: string;
+    orig_category?: string;
+    cand_mpn: string;
+    cand_pdf_url?: string;
+    cand_price_cny?: number;
+    cand_package?: string;
+    cand_category?: string;
+    subcircuit: Record<string, string | number | null>;
+    package_preference?: {
+      policy: PackagePolicy;
+      preferred_packages: string[];
+      filter_mode: PackageFilterMode;
+    };
+    audit_id?: number;
+    item_uid?: string;
+    auto_verify?: boolean;
+  },
+  engineerKey?: string
+): Promise<DeepVerifyLiveResponse> {
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (engineerKey && engineerKey.trim()) {
+    headers["X-Engineer-Key"] = engineerKey.trim();
+  }
+  const res = await fetch("/api/workflow/deep-verify-live", {
+    method: "POST",
+    headers,
+    body: JSON.stringify(payload),
+  });
+  return parseJson<DeepVerifyLiveResponse>(res);
 }
 
 export async function verifyComponent(

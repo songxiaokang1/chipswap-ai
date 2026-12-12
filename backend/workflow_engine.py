@@ -50,7 +50,28 @@ _F_VIN = _field(
     "number",
     None,
     placeholder="如 12.0 / 24.0",
-    help_text="电路实际最高输入电压（含电源波动），用于耐压 SOA 与拓扑压差校验",
+    help_text="电路实际最高输入电压（含电源波动），用于耐压 SOA 与最坏热功耗校验",
+)
+_F_VIN_MIN = _field(
+    "design_vin_min",
+    "最低输入母线电压 Vin_min",
+    "V",
+    False,
+    "number",
+    None,
+    placeholder="选填，如 4.75 / 10.8",
+    help_text="电路实际最低输入电压（欠压波动下限），用于最低启动电压、LDO 压差与 Buck 最大占空比校验",
+)
+_F_VIN_MODE = _field(
+    "vin_mode",
+    "输入电源模式",
+    "",
+    False,
+    "select",
+    "fixed",
+    options=["fixed", "range"],
+    placeholder="选择固定供电或波动范围",
+    help_text="fixed=固定稳压供电；range=波动范围供电（必须填写最低输入电压 Vin_min）",
 )
 _F_VOUT = _field(
     "vout_target",
@@ -168,10 +189,10 @@ _F_TAMB = _field(
 )
 
 CATEGORY_CONDITION_SCHEMAS: dict[str, list[dict[str, Any]]] = {
-    "DC-DC-Adj": [_F_VIN, _F_VOUT, _F_ILOAD_REQ, _F_RTOP, _F_RBOT, _F_EN_NET, _F_INDUCTOR, _F_TAMB],
-    "DC-DC-SOT23": [_F_VIN, _F_VOUT, _F_ILOAD_REQ, _F_RTOP, _F_RBOT, _F_EN_NET, _F_INDUCTOR, _F_TAMB],
-    "DC-DC-Fixed": [_F_VIN, _F_VOUT, _F_ILOAD_REQ, _F_EN_NET, _F_INDUCTOR, _F_TAMB],
-    "LDO": [_F_VIN, _F_VOUT, _F_ILOAD_REQ, _F_COUT_TYPE, _F_TAMB],
+    "DC-DC-Adj": [_F_VIN, _F_VIN_MIN, _F_VIN_MODE, _F_VOUT, _F_ILOAD_REQ, _F_RTOP, _F_RBOT, _F_EN_NET, _F_INDUCTOR, _F_TAMB],
+    "DC-DC-SOT23": [_F_VIN, _F_VIN_MIN, _F_VIN_MODE, _F_VOUT, _F_ILOAD_REQ, _F_RTOP, _F_RBOT, _F_EN_NET, _F_INDUCTOR, _F_TAMB],
+    "DC-DC-Fixed": [_F_VIN, _F_VIN_MIN, _F_VIN_MODE, _F_VOUT, _F_ILOAD_REQ, _F_EN_NET, _F_INDUCTOR, _F_TAMB],
+    "LDO": [_F_VIN, _F_VIN_MIN, _F_VIN_MODE, _F_VOUT, _F_ILOAD_REQ, _F_COUT_TYPE, _F_TAMB],
     "OpAmp": [_F_VIN, _F_ILOAD_OPT, _F_TAMB],
     "Interface": [_F_VIN, _F_MCU_IO_REQ, _F_TAMB],
     "MCU": [_F_VIN, _F_MCU_IO_OPT, _F_TAMB],
@@ -199,6 +220,90 @@ def get_schema_for_category(category: str | None) -> list[dict[str, Any]]:
     if category and category in CATEGORY_CONDITION_SCHEMAS:
         return [dict(f) for f in CATEGORY_CONDITION_SCHEMAS[category]]
     return [dict(f) for f in DEFAULT_CONDITION_SCHEMA]
+
+
+_COUT_TYPE_ALIASES: dict[str, str] = {
+    "mlcc": "MLCC",
+    "ceramic": "MLCC",
+    "ceramic cap": "MLCC",
+    "陶瓷": "MLCC",
+    "陶瓷电容": "MLCC",
+    "贴片电容": "MLCC",
+    "瓷片电容": "MLCC",
+    "多层陶瓷电容": "MLCC",
+    "tantalum": "Tantalum",
+    "tant": "Tantalum",
+    "钽": "Tantalum",
+    "钽电容": "Tantalum",
+    "electrolytic": "Electrolytic",
+    "elec": "Electrolytic",
+    "aluminum": "Electrolytic",
+    "电解": "Electrolytic",
+    "电解电容": "Electrolytic",
+    "铝电解": "Electrolytic",
+    "铝电解电容": "Electrolytic",
+}
+
+_EN_NET_ALIASES: dict[str, str] = {
+    "float": "FLOAT",
+    "floating": "FLOAT",
+    "nc": "FLOAT",
+    "浮空": "FLOAT",
+    "悬空": "FLOAT",
+    "gpio": "GPIO",
+    "mcu": "GPIO",
+    "单片机": "GPIO",
+    "io": "GPIO",
+    "vin": "VIN",
+    "vcc": "VIN",
+    "电源": "VIN",
+    "直连电源": "VIN",
+    "gnd": "GND",
+    "ground": "GND",
+    "接地": "GND",
+}
+
+
+_VIN_MODE_ALIASES: dict[str, str] = {
+    "fixed": "fixed",
+    "fix": "fixed",
+    "constant": "fixed",
+    "固定": "fixed",
+    "固定供电": "fixed",
+    "恒定": "fixed",
+    "稳压": "fixed",
+    "range": "range",
+    "variable": "range",
+    "wide": "range",
+    "波动": "range",
+    "波动范围": "range",
+    "波动供电": "range",
+    "范围": "range",
+    "宽压": "range",
+}
+
+
+def normalize_enum_field(key: str, raw_val: Any) -> tuple[str, str | None]:
+    """N01 + BE-01：归一化常见中英文枚举别名，拒绝无法识别的非法枚举值"""
+    if raw_val is None:
+        return "", None
+    s = str(raw_val).strip()
+    if not s:
+        return "", None
+    sl = s.lower()
+    if key == "cout_type":
+        if sl in _COUT_TYPE_ALIASES:
+            return _COUT_TYPE_ALIASES[sl], None
+        return "", f"输出电容类型 Cout_Type='{s}' 不在支持枚举中（可选：MLCC/陶瓷电容、Tantalum/钽电容、Electrolytic/电解电容）"
+    if key == "en_net":
+        if sl in _EN_NET_ALIASES:
+            return _EN_NET_ALIASES[sl], None
+        return "", f"使能连接网络 EN_Net='{s}' 不在支持枚举中（可选：FLOAT/浮空、GPIO、VIN、GND）"
+    if key == "vin_mode":
+        if sl in _VIN_MODE_ALIASES:
+            return _VIN_MODE_ALIASES[sl], None
+        return "", f"输入电压模式 vin_mode='{s}' 非法（可选：fixed 固定供电 / range 波动范围）"
+    return s, None
 
 
 # ==================== 2. 封装族群分类与偏好策略 ====================
@@ -666,6 +771,9 @@ def _build_prefilled_item(
     inferred_fields: list[str] | None = None,
     enable_live_lookup: bool = True,
     preloaded_live_info: dict[str, Any] | None = None,
+    row_number: int | None = None,
+    raw_quantity: str | None = None,
+    input_errors: list[str] | None = None,
 ) -> dict[str, Any]:
     comp = _match_component_in_db(db, mpn)
     live_info: dict[str, Any] | None = preloaded_live_info
@@ -739,6 +847,9 @@ def _build_prefilled_item(
         "matched_category": matched_category,
         "package": resolved_pkg,
         "quantity": max(1, int(quantity or 1)),
+        "raw_quantity": raw_quantity,
+        "row_number": row_number,
+        "input_errors": list(input_errors or []),
         "selected_by_default": comp is not None or live_info is not None,
         "prefilled_subcircuit": prefilled,
         "missing_required_fields": missing_required,
@@ -796,6 +907,8 @@ def prescreen_bom_items(
 
         raw_sub = {
             "design_vin_max": item.get("design_vin_max"),
+            "design_vin_min": item.get("design_vin_min"),
+            "vin_mode": item.get("vin_mode") or None,
             "vout_target": item.get("vout_target"),
             "iload_a": item.get("iload_a"),
             "tamb_c": item.get("tamb_c"),
@@ -818,6 +931,9 @@ def prescreen_bom_items(
             inferred_fields=list(item.get("inferred_fields") or []),
             enable_live_lookup=(prescreen_mode != "demo_bom"),
             preloaded_live_info=prefetched_live.get(r_idx),
+            row_number=item.get("row_number"),
+            raw_quantity=item.get("raw_quantity"),
+            input_errors=list(item.get("input_errors") or []),
         )
         # 第二层过滤：若立创官方分类确认为无源/接插/蜂鸣器/机械件，自动过滤不进 IC 列表
         if not built.get("matched_in_db") and built.get("matched_category") == "Non-IC-Passive":
@@ -827,17 +943,30 @@ def prescreen_bom_items(
             live_hits += 1
         detected.append(built)
 
+    input_errors_summary = [
+        {
+            "row_number": d.get("row_number"),
+            "designator": d.get("designator", ""),
+            "mpn": d.get("mpn", ""),
+            "errors": d.get("input_errors", []),
+        }
+        for d in detected
+        if d.get("input_errors")
+    ]
     live_hint = f"，其中 {live_hits} 颗库外型号已通过立创实时库自动识别品类与参考规格" if live_hits else ""
+    err_hint = f"；发现 {len(input_errors_summary)} 行解析异常（请修正数量/单位后再确认）" if input_errors_summary else ""
     return {
         "prescreen_mode": prescreen_mode,
         "total_rows_scanned": len(parsed_items),
         "filtered_passive_count": len(filtered_designators),
         "filtered_designators": filtered_designators[:50],
         "live_matched_count": live_hits,
+        "input_errors_count": len(input_errors_summary),
+        "input_errors_summary": input_errors_summary,
         "detected_items": detected,
         "message": (
             f"已扫描 {len(parsed_items)} 行 BOM，自动过滤 {len(filtered_designators)} 颗无源/接插件，"
-            f"识别 {len(detected)} 颗待确认 IC{live_hint}（请核对缺失或假设工况后进入预审）。"
+            f"识别 {len(detected)} 颗待确认 IC{live_hint}{err_hint}（请核对缺失或假设工况后进入预审）。"
         ),
     }
 

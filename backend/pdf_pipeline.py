@@ -19,7 +19,8 @@ from backend.database import Component, ComponentPinout, ComponentSpec
 KEY_PAGE_RULES: list[tuple[str, int, str]] = [
     (r"absolute\s+maximum\s+ratings|极限参数|最大额定值", 5, "Absolute Maximum Ratings"),
     (r"recommended\s+operating\s+conditions|推荐工作条件|electrical\s+characteristics|电气特性", 4, "Electrical Characteristics"),
-    (r"pin\s+configuration|pin\s+functions|pinout|引脚定义|管脚定义", 4, "Pin Configuration"),
+    (r"pin\s+configuration|pin\s+functions|pinout|引脚定义|管脚定义|pin\s+assignment", 4, "Pin Configuration"),
+    (r"thermal\s+information|thermal\s+resistance|rθja|r_theta|结到环境热阻|热特性", 4, "Thermal Information"),
     (r"features|general\s+description|特性|概述", 2, "Features & Overview"),
     (r"package\s+outline|mechanical\s+data|封装尺寸", 2, "Package Outline"),
 ]
@@ -63,61 +64,172 @@ def _render_page_base64(doc: fitz.Document, page_number: int, zoom: float = 1.5)
     return base64.b64encode(pix.tobytes("png")).decode("ascii")
 
 
-def _extract_with_maas(pdf_path: Path, selected_pages: list[int], hint_mpn: str = "") -> dict[str, Any]:
-    doc = fitz.open(pdf_path.as_posix())
-    content_parts: list[dict[str, Any]] = [
-        {
-            "type": "text",
-            "text": (
-                "你是电子元器件 Datasheet 多模态结构化抽取专家。请严格从以下芯片手册关键页图像与文本中提取真实参数，"
-                "禁止编造任何手册中未出现的数字；必须严格区分推荐工作上限(RECOMMENDED)与绝对最大极限(ABS_MAX)，"
-                "以及工作环温(temp_max)与极限结温(tj_max)；每条参数必须标注真实页码 page_number 与原文句子 evidence_snippet。\n"
-                f"提示型号(可参考): {hint_mpn}\n"
-                "请仅输出合法 JSON，格式如下：\n"
-                '{"mpn":"型号","manufacturer":"厂商","origin_type":"imported或domestic","category":"LDO|DC-DC-Fixed|DC-DC-Adj|OpAmp|Interface|MCU|USB-UART",'
-                '"package":"封装如SOIC-8","pin_count":8,"unit_price_cny":1.0,"description":"一句话简介",'
-                '"specs":[{"param_key":"vin_min|vin_max|vin_abs_max|vout|vref|iout_max|temp_min|temp_max|tj_max|r_theta_ja|fsw|gbw|data_rate",'
-                '"param_label":"中文名","rating_type":"RECOMMENDED|ABS_MAX|TYPICAL","value_num":15.0,"value_text":"15.0","unit":"V","test_condition":"条件","page_number":2,"evidence_snippet":"原文句子","highlight_keyword":"15V"}],'
-                '"pinouts":[{"pin_number":1,"pin_name":"GND","pin_function":"Ground","canonical_role":"GND","page_number":3}]}'
-            ),
-        }
-    ]
+def _build_extraction_schema_prompt(hint_mpn: str, package_hint: str = "", category_hint: str = "") -> str:
+    hint_line = f"目标型号: {hint_mpn}"
+    if package_hint:
+        hint_line += f"，优先抽取封装: {package_hint}"
+    if category_hint:
+        hint_line += f"，参考品类: {category_hint}"
+    return (
+        "你是电子元器件 Datasheet 结构化抽取专家。请严格从以下原厂芯片手册关键页中提取真实参数与逐引脚定义，"
+        "禁止编造任何手册中未出现的数字；必须严格区分推荐工作上限(RECOMMENDED)与绝对最大极限(ABS_MAX)，"
+        "以及工作环温(temp_max)与极限结温(tj_max)；每条参数必须标注真实页码 page_number，且 evidence_snippet 必须是原文连续片段，"
+        "highlight_keyword 必须是该页原文中精确存在的短数字/词组以便 PDF 高亮检索。"
+        "注意：SOT-223/SOT-89/TO-252 仅列 1..3 主引脚（pin_count=3，散热片 TAB 不单独计为 Pin 4）；SOIC-8-EP/ESOP-8 仅列 1..8 主引脚（pin_count=8，底部散热焊盘 EP 不单独计为 Pin 9）。\n"
+        f"{hint_line}\n"
+        "请仅输出一个合法 JSON 对象（不要输出 Markdown 围栏之外的多余解释），格式如下：\n"
+        '{"mpn":"型号","manufacturer":"厂商","origin_type":"imported或domestic","category":"LDO|DC-DC-Fixed|DC-DC-Adj|OpAmp|Interface|MCU|USB-UART",'
+        '"package":"封装如SOT-223或SOIC-8","pin_count":8,"unit_price_cny":1.0,"description":"一句话中文简介",'
+        '"specs":[{"param_key":"vin_min|vin_max|vin_abs_max|vout|vref|iout_max|dropout_v|temp_min|temp_max|tj_max|r_theta_ja|fsw|gbw|data_rate",'
+        '"param_label":"中文名","rating_type":"RECOMMENDED|ABS_MAX|TYPICAL","value_num":15.0,"value_text":"15.0","unit":"V","test_condition":"条件","page_number":2,"evidence_snippet":"原文句子","highlight_keyword":"15"}],'
+        '"pinouts":[{"pin_number":1,"pin_name":"GND","pin_function":"Ground","canonical_role":"GND|VIN|VOUT|FB|EN|SW|BOOT|BST|COMP|IN+|IN-|OUT|VCC|VDD|TXD|RXD|A|B|RO|DI|DE|RE|NC","page_number":3}]}'
+    )
 
-    for pg in selected_pages[:4]:
-        if 1 <= pg <= len(doc):
-            pg_text = (doc[pg - 1].get_text("text") or "")[:2000]
-            img_b64 = _render_page_base64(doc, pg, zoom=1.4)
-            content_parts.append({"type": "text", "text": f"--- Page {pg} Text ---\n{pg_text}"})
-            content_parts.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{img_b64}"}})
-    doc.close()
 
-    headers = {
-        "Authorization": f"Bearer {settings.MAAS_API_KEY}",
-        "Content-Type": "application/json",
-    }
-    payload = {
-        "model": settings.MAAS_VISION_MODEL,
-        "messages": [{"role": "user", "content": content_parts}],
-        "temperature": 0.1,
-    }
-    resp = httpx.post(f"{settings.MAAS_BASE_URL}/chat/completions", headers=headers, json=payload, timeout=60.0)
-    resp.raise_for_status()
-    raw = resp.json()["choices"][0]["message"]["content"]
-    match = re.search(r"\{[\s\S]*\}", raw)
+def _parse_json_from_llm(raw: str) -> dict[str, Any]:
+    text = (raw or "").strip()
+    if not text:
+        raise ValueError("MaaS returned empty content")
+    # 优先剥离 markdown json 围栏
+    fenced = re.search(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", text, re.IGNORECASE)
+    if fenced:
+        return json.loads(fenced.group(1))
+    match = re.search(r"\{[\s\S]*\}", text)
     if not match:
         raise ValueError("MaaS response did not contain valid JSON")
     return json.loads(match.group(0))
 
 
-def _normalize_value(num: float, unit: str) -> tuple[float, str]:
+def _extract_with_maas(
+    pdf_path: Path,
+    selected_pages: list[int],
+    hint_mpn: str = "",
+    package_hint: str = "",
+    category_hint: str = "",
+) -> tuple[dict[str, Any], str]:
+    doc = fitz.open(pdf_path.as_posix())
+    pages_text: list[tuple[int, str]] = []
+    for pg in selected_pages[:5]:
+        if 1 <= pg <= len(doc):
+            pages_text.append((pg, (doc[pg - 1].get_text("text") or "").strip()))
+
+    total_text_chars = sum(len(t) for _, t in pages_text)
+    headers = {
+        "Authorization": f"Bearer {settings.MAAS_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    schema_prompt = _build_extraction_schema_prompt(hint_mpn, package_hint, category_hint)
+
+    # 策略 1：当 PDF 具备可提取文本层时，优先调用 MaaS 文本结构化抽取（速度快、兼容所有模型、原文高亮命中率高）
+    if total_text_chars >= 300:
+        try:
+            text_blocks = [
+                f"--- Page {pg} Text ---\n{txt[:2400]}"
+                for pg, txt in pages_text[:4]
+                if txt
+            ]
+            payload_text = {
+                "model": settings.MAAS_MODEL,
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": "你是电子元器件 Datasheet 结构化 JSON 抽取器。禁止长篇分析，直接精准提取并输出合法 JSON。",
+                    },
+                    {
+                        "role": "user",
+                        "content": schema_prompt + "\n\n" + "\n\n".join(text_blocks),
+                    },
+                ],
+                "temperature": 0.1,
+                "max_tokens": 8192,
+            }
+            resp = httpx.post(
+                f"{settings.MAAS_BASE_URL}/chat/completions",
+                headers=headers,
+                json=payload_text,
+                timeout=90.0,
+            )
+            resp.raise_for_status()
+            msg = (resp.json().get("choices") or [{}])[0].get("message") or {}
+            raw = str(msg.get("content") or "").strip()
+            parsed = _parse_json_from_llm(raw)
+            if parsed.get("specs") or parsed.get("pinouts"):
+                doc.close()
+                return parsed, f"huaweicloud-maas-text ({settings.MAAS_MODEL})"
+        except Exception:
+            pass
+
+    # 策略 2：扫描件或文本层抽取为空时，调用 MaaS 多模态视觉抽取
+    content_parts: list[dict[str, Any]] = [{"type": "text", "text": schema_prompt}]
+    for pg, txt in pages_text[:3]:
+        img_b64 = _render_page_base64(doc, pg, zoom=1.3)
+        content_parts.append({"type": "text", "text": f"--- Page {pg} Text ---\n{txt[:1600]}"})
+        content_parts.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{img_b64}"}})
+    doc.close()
+
+    payload = {
+        "model": settings.MAAS_VISION_MODEL,
+        "messages": [{"role": "user", "content": content_parts}],
+        "temperature": 0.1,
+        "max_tokens": 8192,
+    }
+    resp = httpx.post(f"{settings.MAAS_BASE_URL}/chat/completions", headers=headers, json=payload, timeout=90.0)
+    resp.raise_for_status()
+    msg = (resp.json().get("choices") or [{}])[0].get("message") or {}
+    raw = str(msg.get("content") or "").strip()
+    return _parse_json_from_llm(raw), f"huaweicloud-maas-vision ({settings.MAAS_VISION_MODEL})"
+
+
+def _normalize_value(num: float, unit: str, param_key: str = "") -> tuple[float, str]:
     u = unit.strip()
-    if u.lower() == "mv":
+    ul = u.lower().replace("µ", "u").replace("μ", "u")
+    if ul == "mv":
         return round(num / 1000.0, 4), "V"
-    if u.lower() == "ma":
+    if ul == "ma":
         return round(num / 1000.0, 4), "A"
-    if u.lower() == "ua":
+    if ul == "ua":
         return round(num / 1_000_000.0, 6), "A"
+    if param_key == "fsw":
+        if ul == "mhz":
+            return round(num * 1000.0, 2), "kHz"
+        if ul == "hz":
+            return round(num / 1000.0, 4), "kHz"
     return num, u
+
+
+def _normalize_extracted_specs(raw_specs: list[Any]) -> list[dict[str, Any]]:
+    """统一归一化所有抽取渠道（含 MaaS 与离线规则）的电气参数单位，并按 (param_key, rating_type) 去重"""
+    normalized: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for sp in raw_specs or []:
+        if not isinstance(sp, dict) or not sp.get("param_key"):
+            continue
+        key = str(sp["param_key"]).strip()
+        rating = str(sp.get("rating_type") or "RECOMMENDED").strip().upper()
+        dedup_key = (key, rating)
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+
+        item = dict(sp)
+        unit = str(item.get("unit") or "").strip()
+        raw_num = item.get("value_num")
+        num_val: float | None = None
+        if raw_num is not None and raw_num != "" and not isinstance(raw_num, bool):
+            try:
+                num_val = float(raw_num)
+            except (TypeError, ValueError):
+                m = re.search(r"[+-]?\d+(?:\.\d+)?", str(raw_num))
+                num_val = float(m.group(0)) if m else None
+
+        if num_val is not None and unit:
+            norm_num, norm_unit = _normalize_value(num_val, unit, param_key=key)
+            if norm_unit != unit:
+                item["value_num"] = norm_num
+                item["value_text"] = str(norm_num)
+                item["unit"] = norm_unit
+        normalized.append(item)
+    return normalized
 
 
 def _extract_offline_rule_based(pdf_path: Path, selected_pages: list[int], hint_mpn: str = "") -> dict[str, Any]:
@@ -233,6 +345,8 @@ def ingest_datasheet_pdf(
     hint_mpn: str = "",
     origin_type_override: str = "",
     unit_price_override: float | None = None,
+    category_hint: str = "",
+    package_hint: str = "",
 ) -> dict[str, Any]:
     """端到端 PDF 入库流水线（v2.2 安全加固：唯一存储键防覆盖、页数上限校验、禁止覆盖已 VERIFIED 生效器件）"""
     t0 = time.perf_counter()
@@ -265,8 +379,13 @@ def ingest_datasheet_pdf(
         extractor_mode = "offline-rule-parser"
         if settings.maas_enabled:
             try:
-                parsed = _extract_with_maas(pdf_path, selected_page_nums, hint_mpn=hint_mpn)
-                extractor_mode = f"huaweicloud-maas ({settings.MAAS_VISION_MODEL})"
+                parsed, extractor_mode = _extract_with_maas(
+                    pdf_path,
+                    selected_page_nums,
+                    hint_mpn=hint_mpn,
+                    package_hint=package_hint,
+                    category_hint=category_hint,
+                )
             except Exception:
                 parsed = _extract_offline_rule_based(pdf_path, selected_page_nums, hint_mpn=hint_mpn)
                 extractor_mode = "offline-rule-fallback"
@@ -277,9 +396,14 @@ def ingest_datasheet_pdf(
             parsed["origin_type"] = origin_type_override
         if unit_price_override is not None and unit_price_override >= 0:
             parsed["unit_price_cny"] = unit_price_override
+        if category_hint and (not parsed.get("category") or parsed.get("category") == "General-IC"):
+            parsed["category"] = category_hint
+        if package_hint and not parsed.get("package"):
+            parsed["package"] = package_hint
 
         mpn = (hint_mpn.strip() or parsed.get("mpn") or Path(base_clean).stem).upper()
         parsed["mpn"] = mpn
+        parsed["specs"] = _normalize_extracted_specs(parsed.get("specs") or [])
 
         # 保护既有已核验生效器件：禁止通过普通导入覆盖已 VERIFIED 器件及其原厂证据
         existing_comp = db.query(Component).filter(Component.mpn == mpn).first()
@@ -416,32 +540,36 @@ def render_page_with_highlight(pdf_filename: str, page_number: int, keyword: str
         raise FileNotFoundError(f"Datasheet not found: {pdf_filename}")
 
     doc = fitz.open(pdf_path.as_posix())
-    pg_idx = max(0, min(page_number - 1, len(doc) - 1))
-    page = doc[pg_idx]
+    try:
+        total_pages = len(doc)
+        if page_number < 1 or page_number > total_pages:
+            raise ValueError(f"请求页码 {page_number} 超出范围（{pdf_path.name} 共 {total_pages} 页）")
+        pg_idx = page_number - 1
+        page = doc[pg_idx]
 
-    if keyword.strip():
-        candidates = [keyword.strip()]
-        no_space = keyword.strip().replace(" ", "")
-        if no_space != keyword.strip():
-            candidates.append(no_space)
-        matched_rects: list[fitz.Rect] = []
-        for kw in candidates:
-            rects = page.search_for(kw)
-            if rects:
-                matched_rects = rects
-                break
-        for rect in matched_rects:
-            expanded = fitz.Rect(max(28, rect.x0 - 6), rect.y0 - 3, min(page.rect.width - 28, rect.x1 + 140), rect.y1 + 3)
-            annot = page.add_rect_annot(expanded)
-            annot.set_colors(stroke=(0.92, 0.35, 0.05), fill=(1.0, 0.92, 0.23))
-            annot.set_opacity(0.42)
-            annot.set_border(width=1.6)
-            annot.update()
+        if keyword.strip():
+            candidates = [keyword.strip()]
+            no_space = keyword.strip().replace(" ", "")
+            if no_space != keyword.strip():
+                candidates.append(no_space)
+            matched_rects: list[fitz.Rect] = []
+            for kw in candidates:
+                rects = page.search_for(kw)
+                if rects:
+                    matched_rects = rects
+                    break
+            for rect in matched_rects:
+                expanded = fitz.Rect(max(28, rect.x0 - 6), rect.y0 - 3, min(page.rect.width - 28, rect.x1 + 140), rect.y1 + 3)
+                annot = page.add_rect_annot(expanded)
+                annot.set_colors(stroke=(0.92, 0.35, 0.05), fill=(1.0, 0.92, 0.23))
+                annot.set_opacity(0.42)
+                annot.set_border(width=1.6)
+                annot.update()
 
-    # 按最大像素上限自适应缩放，防止超大尺寸 PDF 导致渲染内存暴涨 DoS
-    max_dim = max(float(page.rect.width), float(page.rect.height), 1.0)
-    zoom = min(1.8, float(settings.MAX_RENDER_PIXELS) / max_dim)
-    pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), annots=True)
-    png_bytes = pix.tobytes("png")
-    doc.close()
-    return png_bytes
+        # 按最大像素上限自适应缩放，防止超大尺寸 PDF 导致渲染内存暴涨 DoS
+        max_dim = max(float(page.rect.width), float(page.rect.height), 1.0)
+        zoom = min(1.8, float(settings.MAX_RENDER_PIXELS) / max_dim)
+        pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), annots=True)
+        return pix.tobytes("png")
+    finally:
+        doc.close()

@@ -1,43 +1,86 @@
 import { memo, useEffect, useState } from "react";
 import { buildDatasheetRenderUrl } from "../api";
 import type { CandidateEvaluation, PdfEvidenceFocus } from "../types";
-import { DocumentIcon, ExternalLinkIcon } from "./Icons";
+import { ChevronDownIcon, DocumentIcon, ExternalLinkIcon } from "./Icons";
 
 interface EvidencePanelProps {
+  auditId?: number | null;
+  itemUid?: string;
+  isStale?: boolean;
   candidate: CandidateEvaluation | null;
   focus: PdfEvidenceFocus | null;
   onChangePage: (page: number) => void;
   onSwitchSide: (side: "cand" | "orig") => void;
   checkedBenchIds: Set<string>;
   onToggleBenchItem: (id: string) => void;
+  onDeepVerifyLive?: () => void;
+  deepVerifyBusy?: boolean;
 }
 
 export const EvidencePanel = memo(function EvidencePanel({
+  auditId,
+  itemUid,
+  isStale,
   candidate,
   focus,
   onChangePage,
   onSwitchSide,
   checkedBenchIds,
   onToggleBenchItem,
+  onDeepVerifyLive,
+  deepVerifyBusy = false,
 }: EvidencePanelProps) {
   const [imgLoaded, setImgLoaded] = useState(false);
+  const [imgError, setImgError] = useState(false);
+  const [retryToken, setRetryToken] = useState(0);
+  const [benchExpanded, setBenchExpanded] = useState(false);
 
+  const activeSide = focus?.side ?? "cand";
   const activePdf = focus?.pdf || candidate?.cand_pdf || "";
-  const activePage = focus?.page || 2;
+  const totalPages = Math.max(
+    1,
+    activeSide === "orig"
+      ? (candidate?.orig_pdf_pages ?? 3)
+      : (candidate?.cand_pdf_pages ?? 3)
+  );
+  const isDemoPdf =
+    activeSide === "orig"
+      ? Boolean(candidate?.orig_is_demo_pdf)
+      : Boolean(candidate?.cand_is_demo_pdf);
+  const activePage = Math.min(Math.max(1, focus?.page || 2), totalPages);
   const activeKeyword = focus?.keyword || "";
-  const renderUrl = activePdf ? buildDatasheetRenderUrl(activePdf, activePage, activeKeyword) : "";
+  const renderUrl = activePdf
+    ? `${buildDatasheetRenderUrl(activePdf, activePage, activeKeyword)}${retryToken ? `&r=${retryToken}` : ""}`
+    : "";
 
   useEffect(() => {
     setImgLoaded(false);
+    setImgError(false);
   }, [renderUrl]);
 
+  const benchScopeKey = `${auditId ?? 0}:${itemUid || "none"}:${candidate?.cand_mpn || ""}`;
   const benchList = candidate?.bench_test_checklist ?? [];
   const scope = candidate?.verification_scope;
-  const doneCount = benchList.filter((b) => checkedBenchIds.has(`${candidate?.cand_mpn}:${b.id}`)).length;
+  const doneCount = benchList.filter((b) => checkedBenchIds.has(`${benchScopeKey}:${b.id}`)).length;
   const hasFbEco = candidate?.eco_patches.some((p) => p.target.includes("Rtop") || p.type.includes("反馈"));
 
+  if (isStale) {
+    return (
+      <aside className="glass-panel panel-enter evidence-col" aria-label="规格证据与待实测清单">
+        <div className="panel-head">
+          <h2 className="panel-title">
+            <DocumentIcon size={15} /> 规格证据
+          </h2>
+        </div>
+        <div className="empty-placeholder">
+          工况、勾选项或封装策略已变更，重新执行预审后将刷新对应的规格书原文高亮与实测清单。
+        </div>
+      </aside>
+    );
+  }
+
   return (
-    <aside className="glass-panel panel-enter evidence-col" aria-label="规格证据与待实测清单">
+    <aside className="glass-panel evidence-col" aria-label="规格证据与待实测清单">
       <div className="panel-head">
         <h2 className="panel-title">
           <DocumentIcon size={15} /> 规格证据
@@ -48,7 +91,10 @@ export const EvidencePanel = memo(function EvidencePanel({
       </div>
 
       {focus ? (
-        <div className="evidence-summary-box">
+        <div
+          key={`${focus.pdf}:${focus.page}:${focus.title}:${focus.side}`}
+          className="evidence-summary-box evidence-focus-pulse"
+        >
           <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 8 }}>
             <span className="mono" style={{ fontSize: 12, fontWeight: 600, color: "var(--ink-2)" }}>
               {focus.title}
@@ -57,7 +103,6 @@ export const EvidencePanel = memo(function EvidencePanel({
               {focus.valueText}
             </span>
           </div>
-          {focus.snippet ? <div className="evidence-summary-snippet">{focus.snippet}</div> : null}
         </div>
       ) : null}
 
@@ -68,6 +113,15 @@ export const EvidencePanel = memo(function EvidencePanel({
               <span className="mono" style={{ fontWeight: 600 }}>
                 {activePdf}
               </span>
+              {isDemoPdf ? (
+                <span
+                  className="micro-badge"
+                  style={{ fontSize: 10, padding: "0 5px" }}
+                  title="系统内置预置演示参考 PDF（生产核验请上传独立原厂 Datasheet）"
+                >
+                  演示参考
+                </span>
+              ) : null}
               {candidate ? (
                 <button
                   type="button"
@@ -80,17 +134,43 @@ export const EvidencePanel = memo(function EvidencePanel({
               ) : null}
             </div>
             <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-              {[1, 2, 3].map((p) => (
-                <button
-                  key={p}
-                  type="button"
-                  className={`locate-btn tabular${activePage === p ? " active" : ""}`}
-                  style={{ padding: "1px 5px", fontSize: 11 }}
-                  onClick={() => onChangePage(p)}
-                >
-                  P.{p}
-                </button>
-              ))}
+              {totalPages <= 5 ? (
+                Array.from({ length: totalPages }, (_, i) => i + 1).map((p) => (
+                  <button
+                    key={p}
+                    type="button"
+                    className={`locate-btn tabular${activePage === p ? " active" : ""}`}
+                    style={{ padding: "1px 5px", fontSize: 11 }}
+                    onClick={() => onChangePage(p)}
+                  >
+                    P.{p}
+                  </button>
+                ))
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className="locate-btn"
+                    style={{ padding: "1px 5px", fontSize: 11 }}
+                    disabled={activePage <= 1}
+                    onClick={() => onChangePage(activePage - 1)}
+                  >
+                    上页
+                  </button>
+                  <span className="tabular" style={{ fontSize: 11, color: "var(--ink-2)" }}>
+                    {activePage}/{totalPages}
+                  </span>
+                  <button
+                    type="button"
+                    className="locate-btn"
+                    style={{ padding: "1px 5px", fontSize: 11 }}
+                    disabled={activePage >= totalPages}
+                    onClick={() => onChangePage(activePage + 1)}
+                  >
+                    下页
+                  </button>
+                </>
+              )}
               <a
                 className="locate-btn"
                 style={{ padding: "1px 5px", fontSize: 11 }}
@@ -103,13 +183,36 @@ export const EvidencePanel = memo(function EvidencePanel({
             </div>
           </div>
           <div className="pdf-img-stage">
-            {!imgLoaded ? <div className="skeleton-pulse" /> : null}
-            <img
-              src={renderUrl}
-              alt={`${activePdf} 第 ${activePage} 页原文高亮`}
-              style={{ opacity: imgLoaded ? 1 : 0, position: imgLoaded ? "static" : "absolute" }}
-              onLoad={() => setImgLoaded(true)}
-            />
+            {!imgLoaded && !imgError ? <div className="skeleton-pulse" /> : null}
+            {imgError ? (
+              <div style={{ padding: 16, textAlign: "center", fontSize: 12, color: "var(--ink-2)" }}>
+                <div>PDF 页面渲染失败（第 {activePage}/{totalPages} 页）</div>
+                <div style={{ marginTop: 8, display: "inline-flex", gap: 8 }}>
+                  <button
+                    type="button"
+                    className="btn"
+                    style={{ fontSize: 11.5, padding: "3px 8px" }}
+                    onClick={() => setRetryToken((t) => t + 1)}
+                  >
+                    重试加载
+                  </button>
+                  <a className="locate-btn" href={renderUrl} target="_blank" rel="noreferrer">
+                    直接打开
+                  </a>
+                </div>
+              </div>
+            ) : (
+              <img
+                src={renderUrl}
+                alt={`${activePdf} 第 ${activePage} 页原文高亮`}
+                style={{ opacity: imgLoaded ? 1 : 0, position: imgLoaded ? "static" : "absolute" }}
+                onLoad={() => setImgLoaded(true)}
+                onError={() => {
+                  setImgLoaded(true);
+                  setImgError(true);
+                }}
+              />
+            )}
           </div>
         </div>
       ) : candidate && (candidate.cand_pdf_url || candidate.orig_pdf_url || candidate.cand_lcsc_url) ? (
@@ -129,6 +232,17 @@ export const EvidencePanel = memo(function EvidencePanel({
             <strong className="tabular">¥{candidate.cand_price_cny.toFixed(3)}</strong>
           </div>
           <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+            {candidate.cand_verification_status === "PROVISIONAL_LIVE" && onDeepVerifyLive ? (
+              <button
+                type="button"
+                className="btn primary"
+                style={{ fontSize: 11.5, padding: "4px 10px" }}
+                disabled={deepVerifyBusy}
+                onClick={onDeepVerifyLive}
+              >
+                {deepVerifyBusy ? "正在解析官方 PDF..." : "一键拉取 PDF 深度核验并重算"}
+              </button>
+            ) : null}
             {candidate.cand_pdf_url ? (
               <a
                 className="btn"
@@ -208,35 +322,55 @@ export const EvidencePanel = memo(function EvidencePanel({
         </div>
       ) : null}
 
-      {/* 动态特性与仿真待实测清单（极简无小字，原因悬停展示） */}
-      <div className="section-subhead">
-        <span>动态特性与仿真待实测清单</span>
-        <small className="tabular">
-          {doneCount} / {benchList.length}
-        </small>
-      </div>
-
+      {/* 动态特性与仿真待实测清单（默认折叠，按需展开） */}
       {benchList.length > 0 && candidate ? (
-        <div className="bench-list">
-          {benchList.map((item) => {
-            const key = `${candidate.cand_mpn}:${item.id}`;
-            const checked = checkedBenchIds.has(key);
-            return (
-              <label
-                key={item.id}
-                className={`bench-item${checked ? " checked" : ""}`}
-                title={item.reason}
-              >
-                <input
-                  type="checkbox"
-                  className="item-check"
-                  checked={checked}
-                  onChange={() => onToggleBenchItem(key)}
-                />
-                <span className="bench-title">{item.title}</span>
-              </label>
-            );
-          })}
+        <div className={`bench-fold-card${benchExpanded ? " is-open" : ""}`}>
+          <button
+            type="button"
+            className="bench-fold-trigger"
+            aria-expanded={benchExpanded}
+            aria-controls={`bench-fold-body-${benchScopeKey}`}
+            onClick={() => setBenchExpanded((v) => !v)}
+          >
+            <span className="bench-fold-title">动态特性与仿真待实测清单</span>
+            <span className="bench-fold-meta tabular">
+              <span className="micro-badge">
+                {doneCount} / {benchList.length}
+              </span>
+              <ChevronDownIcon size={13} className="bench-fold-chevron" />
+            </span>
+          </button>
+
+          <div
+            id={`bench-fold-body-${benchScopeKey}`}
+            className="bench-fold-collapse"
+            aria-hidden={!benchExpanded}
+          >
+            <div className="bench-fold-inner">
+              <div className="bench-list">
+                {benchList.map((item) => {
+                  const key = `${benchScopeKey}:${item.id}`;
+                  const checked = checkedBenchIds.has(key);
+                  return (
+                    <label
+                      key={item.id}
+                      className={`bench-item${checked ? " checked" : ""}`}
+                      title={item.reason}
+                    >
+                      <input
+                        type="checkbox"
+                        className="item-check"
+                        tabIndex={benchExpanded ? 0 : -1}
+                        checked={checked}
+                        onChange={() => onToggleBenchItem(key)}
+                      />
+                      <span className="bench-title">{item.title}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
         </div>
       ) : null}
     </aside>

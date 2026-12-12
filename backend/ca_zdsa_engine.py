@@ -15,7 +15,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
-RULE_ENGINE_VERSION = "ca_zdsa_v2.1.0"
+RULE_ENGINE_VERSION = "ca_zdsa_v2.2.0"
 
 E96_BASE: list[float] = [
     1.00, 1.02, 1.05, 1.07, 1.10, 1.13, 1.15, 1.18, 1.21, 1.24, 1.27, 1.30,
@@ -136,7 +136,23 @@ def run_ca_zdsa_verification(
             "多引脚复杂器件（MCU/桥接芯片）仅完成电源与核心引脚比对，禁止无条件自动直替。",
         )
 
-    vin_bus = float(subcircuit["design_vin_max"]) if _is_valid_num(subcircuit.get("design_vin_max")) and float(subcircuit["design_vin_max"]) > 0 else None
+    raw_vin_max = subcircuit.get("design_vin_max")
+    raw_vin_min = subcircuit.get("design_vin_min")
+    vin_bus = float(raw_vin_max) if _is_valid_num(raw_vin_max) and float(raw_vin_max) > 0 else None
+    vin_min_input = float(raw_vin_min) if _is_valid_num(raw_vin_min) and float(raw_vin_min) > 0 else None
+
+    # F03：显式拒绝非正数输入电压（如 0V / -5V），禁止把 0V 静默折叠回退到 Vin_max
+    if _is_valid_num(raw_vin_max) and float(raw_vin_max) <= 0:
+        msg = f"最高输入电压 Design_Vin_Max={raw_vin_max}V 非法（必须大于 0V）"
+        hard_red_reasons.append(msg)
+        add_check("R_SOA_VIN_RANGE", "输入电压区间合法性", "Vin_max > 0V", f"{raw_vin_max}V (非法!)", "RED", msg)
+    if _is_valid_num(raw_vin_min) and float(raw_vin_min) <= 0:
+        msg = f"最低输入电压 Design_Vin_Min={raw_vin_min}V 非法（必须大于 0V，不可为 0V 或负值）"
+        hard_red_reasons.append(msg)
+        add_check("R_SOA_VIN_RANGE", "输入电压区间合法性", "Vin_min > 0V", f"{raw_vin_min}V (非法!)", "RED", msg)
+
+    # F03：上限耐压用 vin_max，最低启动电压与压差下限优先用 design_vin_min（未填时保守回退 vin_bus）
+    vin_low = vin_min_input if vin_min_input is not None else vin_bus
     vout_target = float(subcircuit["vout_target"]) if _is_valid_num(subcircuit.get("vout_target")) and float(subcircuit["vout_target"]) > 0 else None
     iload = float(subcircuit["iload_a"]) if _is_valid_num(subcircuit.get("iload_a")) and float(subcircuit["iload_a"]) >= 0 else None
     tamb = float(subcircuit["tamb_c"]) if _is_valid_num(subcircuit.get("tamb_c")) else 50.0
@@ -147,48 +163,76 @@ def run_ca_zdsa_verification(
     en_net = (subcircuit.get("en_net") or "").strip().upper()
     mcu_io_v = float(subcircuit["mcu_io_v"]) if _is_valid_num(subcircuit.get("mcu_io_v")) and float(subcircuit["mcu_io_v"]) > 0 else None
 
+    if vin_bus is not None and vin_min_input is not None and vin_min_input > vin_bus:
+        msg = f"输入电压区间非法：最低输入 Vin_min({vin_min_input}V) > 最高输入 Vin_max({vin_bus}V)"
+        hard_red_reasons.append(msg)
+        add_check("R_SOA_VIN_RANGE", "输入电压区间合法性", f"Vin_min({vin_min_input}V) ≤ Vin_max({vin_bus}V)", "区间倒置 (非法!)", "RED", msg)
+
     # ---------------- 候选独立硬约束 1：输入电压窗口与拓扑压差可达性 (R_SOA_VIN & R_TOPO_DROPOUT) ----------------
     cand_vin_min = s_num(cand_specs, "vin_min")
     cand_vin_max = s_num(cand_specs, "vin_max")
     cand_vin_abs = s_num(cand_specs, "vin_abs_max")
+    orig_vout_fixed = s_num(orig_specs, "vout")
     cand_vout_fixed = s_num(cand_specs, "vout")
     cand_dropout = s_num(cand_specs, "dropout_v") or 0.25
 
     if vin_bus is not None:
         if cand_vin_abs is not None and vin_bus >= cand_vin_abs:
-            msg = f"母线电压 {vin_bus}V 达到或超过候选绝对最大极限耐压 {cand_vin_abs}V，必击穿烧毁"
+            msg = f"母线最高电压 {vin_bus}V 达到或超过候选绝对最大极限耐压 {cand_vin_abs}V，必击穿烧毁"
             hard_red_reasons.append(msg)
-            add_check("R_SOA_VIN", "候选输入耐压独立包络", f"Vin({vin_bus}V) < Vin_abs({cand_vin_abs}V)", f"{vin_bus}V ≥ {cand_vin_abs}V (击穿!)", "RED", msg)
+            add_check("R_SOA_VIN", "候选输入耐压独立包络", f"Vin_max({vin_bus}V) < Vin_abs({cand_vin_abs}V)", f"{vin_bus}V ≥ {cand_vin_abs}V (击穿!)", "RED", msg)
         elif cand_vin_max is not None and vin_bus > cand_vin_max:
-            msg = f"母线电压 {vin_bus}V 超过候选推荐最大工作电压 {cand_vin_max}V"
+            msg = f"母线最高电压 {vin_bus}V 超过候选推荐最大工作电压 {cand_vin_max}V"
             hard_red_reasons.append(msg)
-            add_check("R_SOA_VIN", "候选输入耐压独立包络", f"Vin({vin_bus}V) ≤ Vin_rec_max({cand_vin_max}V)", f"{vin_bus}V > {cand_vin_max}V (超限!)", "RED", msg)
-        elif cand_vin_min is not None and vin_bus < cand_vin_min:
-            msg = f"供电电压 {vin_bus}V 低于候选最低工作启动电压 {cand_vin_min}V，无法正常工作"
+            add_check("R_SOA_VIN", "候选输入耐压独立包络", f"Vin_max({vin_bus}V) ≤ Vin_rec_max({cand_vin_max}V)", f"{vin_bus}V > {cand_vin_max}V (超限!)", "RED", msg)
+
+    if vin_low is not None and cand_vin_min is not None and vin_low < cand_vin_min:
+        vin_low_label = "最低输入 Vin_min" if vin_min_input is not None else "供电电压 Vin"
+        msg = f"{vin_low_label} {vin_low}V 低于候选最低工作启动电压 {cand_vin_min}V，无法正常启动稳压"
+        hard_red_reasons.append(msg)
+        add_check("R_SOA_VIN_MIN", "候选最低启动电压校验", f"Vin_min({vin_low}V) ≥ Vin_start({cand_vin_min}V)", f"{vin_low}V < {cand_vin_min}V (欠压!)", "RED", msg)
+
+    # F02：固定输出器件必须校验额定固定输出电压与电路目标输出电压的一致性（±5% 容差窗）
+    if cand_category in ("LDO", "DC-DC-Fixed") and cand_vout_fixed is not None and vout_target is not None:
+        vout_err_pct = abs(cand_vout_fixed - vout_target) / max(vout_target, 0.1) * 100.0
+        if vout_err_pct > 5.0:
+            orig_hint = (
+                f"（注意：原厂额定输出 {orig_vout_fixed}V 亦与目标 {vout_target}V 不符，请核对原件型号或目标工况）"
+                if (orig_vout_fixed is not None and abs(orig_vout_fixed - vout_target) / max(vout_target, 0.1) > 0.05)
+                else ""
+            )
+            msg = f"固定输出电压失配：候选固定输出 {cand_vout_fixed}V 与电路目标 {vout_target}V 偏差 {vout_err_pct:.1f}% (>5%)，严禁直接替换{orig_hint}"
             hard_red_reasons.append(msg)
-            add_check("R_SOA_VIN", "候选最低启动电压校验", f"Vin({vin_bus}V) ≥ Vin_min({cand_vin_min}V)", f"{vin_bus}V < {cand_vin_min}V (欠压!)", "RED", msg)
+            add_check(
+                "R_FIXED_VOUT_MATCH",
+                "固定输出与目标电压一致性",
+                f"|Vout_cand({cand_vout_fixed}V) - Vout_target({vout_target}V)| ≤ 5%",
+                f"偏差 {vout_err_pct:.1f}% (目标失配!)",
+                "RED",
+                msg,
+            )
 
     eff_vout = vout_target if vout_target is not None else cand_vout_fixed
-    if vin_bus is not None and eff_vout is not None:
+    if vin_low is not None and eff_vout is not None:
         if cand_category.startswith("DC-DC"):
-            # Buck 降压拓扑压差可达性检查（考虑最大占空比裕量，要求 Vin > Vout * 1.05）
-            if vin_bus <= eff_vout:
-                msg = f"降压(Buck)拓扑稳压不可达：输入电压 {vin_bus}V ≤ 目标输出电压 {eff_vout}V"
+            # Buck 降压拓扑压差可达性检查（按最低输入电压核算，要求 Vin_min > Vout * 1.08）
+            if vin_low <= eff_vout:
+                msg = f"降压(Buck)拓扑稳压不可达：最低输入电压 {vin_low}V ≤ 目标输出电压 {eff_vout}V"
                 hard_red_reasons.append(msg)
-                add_check("R_TOPO_DROPOUT", "降压拓扑稳压可达性", f"Vin({vin_bus}V) > Vout({eff_vout}V)", "拓扑不可达 (Buck无法升压)", "RED", msg)
-            elif vin_bus < eff_vout * 1.08:
+                add_check("R_TOPO_DROPOUT", "降压拓扑稳压可达性", f"Vin_min({vin_low}V) > Vout({eff_vout}V)", "拓扑不可达 (Buck无法升压)", "RED", msg)
+            elif vin_low < eff_vout * 1.08:
                 unpatched_warnings.append("Buck 输入输出压差过小，接近最大占空比极限")
-                add_check("R_TOPO_DROPOUT", "降压拓扑最大占空比裕量", f"Vin({vin_bus}V) ≥ 1.08×Vout({eff_vout}V)", "占空比接近 100% 极限", "YELLOW", "压差裕量不足 8%，重载压降下可能跌出稳压区。")
+                add_check("R_TOPO_DROPOUT", "降压拓扑最大占空比裕量", f"Vin_min({vin_low}V) ≥ 1.08×Vout({eff_vout}V)", "占空比接近 100% 极限", "YELLOW", "最低输入下压差裕量不足 8%，重载压降下可能跌出稳压区。")
         elif cand_category == "LDO":
             min_req_vin = round(eff_vout + cand_dropout, 3)
-            if vin_bus < eff_vout:
-                msg = f"LDO 拓扑不可达：输入 {vin_bus}V 低于输出 {eff_vout}V"
+            if vin_low < eff_vout:
+                msg = f"LDO 拓扑不可达：最低输入 {vin_low}V 低于输出 {eff_vout}V"
                 hard_red_reasons.append(msg)
-                add_check("R_TOPO_DROPOUT", "LDO 压差稳压可达性", f"Vin({vin_bus}V) ≥ Vout+Vdrop({min_req_vin}V)", "输入低于输出 (不可达)", "RED", msg)
-            elif vin_bus < min_req_vin:
-                msg = f"LDO 压差不足：输入 {vin_bus}V < 输出 {eff_vout}V + 最大压差 {cand_dropout}V ({min_req_vin}V)，必跌出稳压区"
+                add_check("R_TOPO_DROPOUT", "LDO 压差稳压可达性", f"Vin_min({vin_low}V) ≥ Vout+Vdrop({min_req_vin}V)", "输入低于输出 (不可达)", "RED", msg)
+            elif vin_low < min_req_vin:
+                msg = f"LDO 压差不足：最低输入 {vin_low}V < 输出 {eff_vout}V + 最大压差 {cand_dropout}V ({min_req_vin}V)，必跌出稳压区"
                 hard_red_reasons.append(msg)
-                add_check("R_TOPO_DROPOUT", "LDO 压差稳压可达性", f"Vin({vin_bus}V) ≥ Vout+Vdrop({min_req_vin}V)", f"{vin_bus}V < {min_req_vin}V (跌出稳压)", "RED", msg)
+                add_check("R_TOPO_DROPOUT", "LDO 压差稳压可达性", f"Vin_min({vin_low}V) ≥ Vout+Vdrop({min_req_vin}V)", f"{vin_low}V < {min_req_vin}V (跌出稳压)", "RED", msg)
 
     # ---------------- 候选独立硬约束 2：持续负载电流能力校验 (R_SOA_ILOAD) ----------------
     cand_imax = s_num(cand_specs, "iout_max")
@@ -383,53 +427,71 @@ def run_ca_zdsa_verification(
     t_amb_limit = s_num(cand_specs, "temp_max")
     tj_max = s_num(cand_specs, "tj_max") or t_amb_limit or 125.0
     thermal_margin_score = 0.85
+    is_thermal_power_cat = (cand_category == "LDO") or cand_category.startswith("DC-DC")
+    thermal_check_executed = False
 
     if t_amb_limit is not None and tamb > t_amb_limit:
         msg = f"工作环境温度 {tamb}°C 超过候选芯片推荐最高环境温度 {t_amb_limit}°C"
         hard_red_reasons.append(msg)
         add_check("R_THERMAL_AMB", "推荐环境温度边界", f"Tamb({tamb}°C) ≤ Tamb_max({t_amb_limit}°C)", f"{tamb}°C > {t_amb_limit}°C (超环温!)", "RED", msg)
 
-    if r_theta is not None and vin_bus is not None and iload is not None and iload > 0:
-        if cand_category == "LDO" and eff_vout is not None and vin_bus > eff_vout:
-            pd_watt = (vin_bus - eff_vout) * iload + vin_bus * 0.002
-        elif cand_category.startswith("DC-DC") and eff_vout is not None:
-            # 保守按 IC 内部导通与开关损耗占输出功率 ~10% 估算芯片自身发热
-            pd_watt = eff_vout * iload * 0.10
-        else:
-            pd_watt = vin_bus * min(iload, 0.015)
+    if vin_bus is not None and iload is not None and iload > 0:
+        if r_theta is not None:
+            thermal_check_executed = True
+            if cand_category == "LDO" and eff_vout is not None and vin_bus > eff_vout:
+                pd_watt = (vin_bus - eff_vout) * iload + vin_bus * 0.002
+            elif cand_category.startswith("DC-DC") and eff_vout is not None:
+                # 保守按 IC 内部导通与开关损耗占输出功率 ~10% 估算芯片自身发热
+                pd_watt = eff_vout * iload * 0.10
+            else:
+                pd_watt = vin_bus * min(iload, 0.015)
 
-        tj_est = round(tamb + pd_watt * r_theta, 1)
-        # 采用明确的绝对工程温差降额（极限结温减 18°C，且不超过 0.85 * tj_max）
-        derated_limit = round(min(tj_max - 18.0, tj_max * 0.85), 1)
-        thermal_margin_score = max(0.0, min(1.0, (tj_max - tj_est) / max(tj_max - tamb, 1.0)))
+            tj_est = round(tamb + pd_watt * r_theta, 1)
+            # 采用明确的绝对工程温差降额（极限结温减 18°C，且不超过 0.85 * tj_max）
+            derated_limit = round(min(tj_max - 18.0, tj_max * 0.85), 1)
+            thermal_margin_score = max(0.0, min(1.0, (tj_max - tj_est) / max(tj_max - tamb, 1.0)))
 
-        if tj_est > tj_max:
-            msg = f"工况功耗 {pd_watt:.2f}W × 热阻 {r_theta}°C/W 致预估结温达 {tj_est}°C > 极限结温 {tj_max}°C，必过温关断或烧毁"
-            hard_red_reasons.append(msg)
-            add_check("R_THERMAL_SOA", "热力学结温安全边界", f"Tj = {tamb}°C + {pd_watt:.2f}W×{r_theta}°C/W", f"Tj={tj_est}°C > {tj_max}°C (过温阻断!)", "RED", msg)
-        elif tj_est > derated_limit:
-            unpatched_warnings.append(f"预估结温 {tj_est}°C 超过工程降额线 {derated_limit}°C（上限 {tj_max}°C）")
+            if tj_est > tj_max:
+                msg = f"工况功耗 {pd_watt:.2f}W × 热阻 {r_theta}°C/W 致预估结温达 {tj_est}°C > 极限结温 {tj_max}°C，必过温关断或烧毁"
+                hard_red_reasons.append(msg)
+                add_check("R_THERMAL_SOA", "热力学结温安全边界", f"Tj = {tamb}°C + {pd_watt:.2f}W×{r_theta}°C/W", f"Tj={tj_est}°C > {tj_max}°C (过温阻断!)", "RED", msg)
+            elif tj_est > derated_limit:
+                unpatched_warnings.append(f"预估结温 {tj_est}°C 超过工程降额线 {derated_limit}°C（上限 {tj_max}°C）")
+                add_check(
+                    "R_THERMAL_SOA",
+                    "热力学结温降额裕度",
+                    f"Tj = {tamb}°C + {pd_watt:.2f}W×{r_theta}°C/W",
+                    f"Tj={tj_est}°C > 降额线 {derated_limit}°C",
+                    "YELLOW",
+                    f"结温逼近极限 {tj_max}°C，热裕度不足，禁止无散热复核直接变绿采纳！",
+                )
+            else:
+                add_check(
+                    "R_THERMAL_SOA",
+                    "热力学结温降额裕度",
+                    f"Tj = {tamb}°C + {pd_watt:.2f}W×{r_theta}°C/W",
+                    f"Tj={tj_est}°C ≤ {derated_limit}°C (安全)",
+                    "GREEN",
+                    f"功耗 {pd_watt:.2f}W 下结温远离极限结温 {tj_max}°C，热安全裕度充足。",
+                )
+        elif is_thermal_power_cat:
+            # BE-03：适用功率热校验的品类缺少 r_theta_ja 时，必须记录待复核并阻断自动采纳
+            msg = f"候选芯片 {cand_mpn} 缺少热阻参数 r_theta_ja，无法完成热力学结温降额验算，禁止自动采纳"
+            unpatched_warnings.append(msg)
+            thermal_margin_score = 0.0
             add_check(
                 "R_THERMAL_SOA",
                 "热力学结温降额裕度",
-                f"Tj = {tamb}°C + {pd_watt:.2f}W×{r_theta}°C/W",
-                f"Tj={tj_est}°C > 降额线 {derated_limit}°C",
-                "YELLOW",
-                f"结温逼近极限 {tj_max}°C，热裕度不足，禁止无散热复核直接变绿采纳！",
-            )
-        else:
-            add_check(
-                "R_THERMAL_SOA",
-                "热力学结温降额裕度",
-                f"Tj = {tamb}°C + {pd_watt:.2f}W×{r_theta}°C/W",
-                f"Tj={tj_est}°C ≤ {derated_limit}°C (安全)",
-                "GREEN",
-                f"功耗 {pd_watt:.2f}W 下结温远离极限结温 {tj_max}°C，热安全裕度充足。",
+                f"Tj = {tamb}°C + Pd × RθJA (缺失 RθJA)",
+                "缺少热阻数据 (待复核)",
+                "REVIEW_REQUIRED",
+                msg,
             )
 
     # ---------------- Stage 3 & Stage 4：子项严重度汇总、可采纳门禁与净降本效用评分 ----------------
     check_statuses = {c["status"] for c in checks}
     has_sub_yellow = "YELLOW" in check_statuses
+    has_sub_review = "REVIEW_REQUIRED" in check_statuses
     has_sub_red = "RED" in check_statuses or bool(hard_red_reasons)
 
     mod_labels = {
@@ -444,6 +506,7 @@ def run_ca_zdsa_verification(
     all_eco_verified = bool(eco_patches) and all(p.get("verified") is True for p in eco_patches)
     can_adopt_zero_mod = (
         not has_sub_red
+        and not has_sub_review
         and not has_sub_yellow
         and mod_level == 0
         and not partial_pinout
@@ -452,6 +515,7 @@ def run_ca_zdsa_verification(
     )
     can_adopt_max_saving = (
         not has_sub_red
+        and not has_sub_review
         and not partial_pinout
         and not unpatched_warnings
         and cand_price < orig_price

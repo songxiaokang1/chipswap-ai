@@ -751,16 +751,24 @@ def generate_reference_datasheet_pdf(item: dict[str, Any]) -> str:
 
 
 def seed_database(db: Session) -> int:
-    """初始化预置芯片库并强制逐颗执行四道入库防错与 PDF 原文双向反查门禁（任何硬错误立即抛异常阻断启动！）"""
+    """初始化预置芯片库并强制逐颗执行四道入库防错门禁；保护已手工替换的独立原厂 PDF 不被重启覆盖"""
     updated = 0
     for item in SEED_COMPONENTS:
-        pdf_filename = generate_reference_datasheet_pdf(item)
+        default_pdf = _safe_filename(item["mpn"])
+        default_pdf_path = DATASHEET_DIR / default_pdf
+        comp = db.query(Component).filter(Component.mpn == item["mpn"]).first()
+
+        # F07：若该型号已存在且指向手工上传的独立原厂 PDF（非内置默认文件名），重启时跳过覆盖以保护独立证据
+        if comp and comp.datasheet_file and comp.datasheet_file != default_pdf and (DATASHEET_DIR / comp.datasheet_file).exists():
+            continue
+
+        pdf_filename = default_pdf if (default_pdf_path.exists() and default_pdf_path.stat().st_size > 1000) else generate_reference_datasheet_pdf(item)
         pdf_path = DATASHEET_DIR / pdf_filename
         gate = validate_component_record(item, pdf_path=pdf_path, trusted_source=True)
         if gate["hard_errors"]:
             raise RuntimeError(f"Seed component {item['mpn']} failed integrity gate: {gate['hard_errors']}")
 
-        comp = db.query(Component).filter(Component.mpn == item["mpn"]).first()
+        seed_note = f"[内置演示参考 PDF · 非独立原厂原件] {gate['integrity_notes']}".strip()
         if comp:
             comp.manufacturer = item["manufacturer"]
             comp.origin_type = item["origin_type"]
@@ -773,7 +781,8 @@ def seed_database(db: Session) -> int:
             comp.datasheet_pages = 3
             comp.verification_status = gate["verification_status"]
             comp.partial_pinout = gate["partial_pinout"]
-            comp.integrity_notes = gate["integrity_notes"]
+            comp.integrity_notes = seed_note
+            comp.verified_by = comp.verified_by or "seed-demo-reference"
             db.query(ComponentSpec).filter(ComponentSpec.component_id == comp.id).delete(synchronize_session="fetch")
             db.query(ComponentPinout).filter(ComponentPinout.component_id == comp.id).delete(synchronize_session="fetch")
         else:
@@ -791,7 +800,8 @@ def seed_database(db: Session) -> int:
                 datasheet_pages=3,
                 verification_status=gate["verification_status"],
                 partial_pinout=gate["partial_pinout"],
-                integrity_notes=gate["integrity_notes"],
+                integrity_notes=seed_note,
+                verified_by="seed-demo-reference",
             )
             db.add(comp)
             db.flush()

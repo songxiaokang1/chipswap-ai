@@ -1,4 +1,4 @@
-import { memo } from "react";
+import { memo, useEffect, useState } from "react";
 import type { HealthResponse } from "../types";
 import { DocumentIcon, UploadIcon } from "./Icons";
 
@@ -13,11 +13,28 @@ export const TopBar = memo(function TopBar({
   onOpenLibrary,
   onOpenIngest,
 }: TopBarProps) {
+  const [scrolled, setScrolled] = useState(false);
+
+  useEffect(() => {
+    const onScroll = () => {
+      setScrolled(window.scrollY > 6);
+    };
+    onScroll();
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => window.removeEventListener("scroll", onScroll);
+  }, []);
   const dbLabel = health
-    ? `已核验 ${health.verified_components_count}/${health.components_count}`
+    ? typeof health.independent_verified_components_count === "number" &&
+      typeof health.demo_reference_components_count === "number"
+      ? `独立核验 ${health.independent_verified_components_count} · 演示参考 ${health.demo_reference_components_count}`
+      : `已核验 ${health.verified_components_count}/${health.components_count}`
     : "连接检测中";
+  const cacheTotal = (health?.cache?.hits ?? 0) + (health?.cache?.misses ?? 0);
+  const cachePrefix = health?.cache?.backend === "huaweicloud-redis" ? "Redis" : "缓存";
   const cacheLabel = health
-    ? `缓存 ${health.cache?.hit_rate ?? "就绪"}`
+    ? cacheTotal > 0 && typeof health.cache?.hit_rate_pct === "number"
+      ? `${cachePrefix} ${health.cache.hit_rate_pct.toFixed(1)}%`
+      : `${cachePrefix} 就绪`
     : "缓存 -";
   const maasLabel = health
     ? health.maas_enabled
@@ -26,7 +43,7 @@ export const TopBar = memo(function TopBar({
     : "引擎 -";
 
   return (
-    <header className="topbar">
+    <header className={`topbar${scrolled ? " is-scrolled" : ""}`}>
       <div className="brand">
         <div className="brand-mark" aria-hidden="true">
           芯

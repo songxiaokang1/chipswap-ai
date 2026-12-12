@@ -17,7 +17,9 @@ export const ComponentLibraryTab = memo(function ComponentLibraryTab({
   const [categoryFilter, setCategoryFilter] = useState("ALL");
   const [originFilter, setOriginFilter] = useState("ALL");
   const [keyword, setKeyword] = useState("");
-  const [engineerKey, setEngineerKey] = useState("chipswap-eng-local-dev");
+  const [engineerKey, setEngineerKey] = useState(() =>
+    typeof window !== "undefined" ? window.localStorage.getItem("chipswap_engineer_key") || "" : ""
+  );
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [, startTransition] = useTransition();
 
@@ -93,7 +95,14 @@ export const ComponentLibraryTab = memo(function ComponentLibraryTab({
           placeholder="工程师口令"
           title="核验激活未核验器件时使用"
           value={engineerKey}
-          onChange={(e) => setEngineerKey(e.target.value)}
+          onChange={(e) => {
+            const v = e.target.value;
+            setEngineerKey(v);
+            if (typeof window !== "undefined") {
+              if (v.trim()) window.localStorage.setItem("chipswap_engineer_key", v.trim());
+              else window.localStorage.removeItem("chipswap_engineer_key");
+            }
+          }}
         />
       </div>
 

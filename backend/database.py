@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 from sqlalchemy import (
     Boolean,
     Column,
@@ -11,7 +11,9 @@ from sqlalchemy import (
     String,
     Text,
     create_engine,
+    text,
 )
+from sqlalchemy.dialects.mysql import LONGTEXT
 from sqlalchemy.orm import declarative_base, relationship, sessionmaker
 
 from backend.config import settings
@@ -45,7 +47,7 @@ class Component(Base):
     integrity_notes = Column(Text, default="")
     verified_by = Column(String(64), default="")
     verified_at = Column(DateTime, nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
     specs = relationship("ComponentSpec", back_populates="component", cascade="all, delete-orphan")
     pinouts = relationship("ComponentPinout", back_populates="component", cascade="all, delete-orphan")
@@ -101,13 +103,24 @@ class BomAudit(Base):
     cost_before_cny = Column(Float, default=0.0)
     cost_after_cny = Column(Float, default=0.0)
     cost_saving_pct = Column(Float, default=0.0)
-    result_json = Column(Text, nullable=False)
+    result_json = Column(Text().with_variant(LONGTEXT(), "mysql"), nullable=False)
     used_maas = Column(Boolean, default=False)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
 
 def init_db() -> None:
     Base.metadata.create_all(bind=engine)
+    # F06：针对存量 MySQL RDS 数据库执行幂等列容量升级（TEXT -> LONGTEXT），避免 >64KiB 报告写入截断或失败
+    if engine.dialect.name == "mysql":
+        with engine.begin() as conn:
+            col_type = conn.execute(
+                text(
+                    "SELECT DATA_TYPE FROM information_schema.COLUMNS "
+                    "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'bom_audits' AND COLUMN_NAME = 'result_json'"
+                )
+            ).scalar()
+            if col_type and str(col_type).lower() != "longtext":
+                conn.execute(text("ALTER TABLE bom_audits MODIFY COLUMN result_json LONGTEXT NOT NULL"))
 
 
 def get_db():

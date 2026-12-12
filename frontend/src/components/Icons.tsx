@@ -62,6 +62,31 @@ export function ArrowRightIcon({ size = 13, ...props }: IconProps) {
   );
 }
 
+export function ArrowLeftIcon({ size = 13, ...props }: IconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" {...props}>
+      <path d="M12.5 8h-9M6.8 4.8L3.5 8l3.3 3.2" />
+    </svg>
+  );
+}
+
+export function ChevronDownIcon({ size = 13, ...props }: IconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" {...props}>
+      <path d="M4.2 6.2L8 10l3.8-3.8" />
+    </svg>
+  );
+}
+
+export function RefreshIcon({ size = 13, ...props }: IconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" {...props}>
+      <path d="M13 8a5 5 0 1 1-1.35-3.42" />
+      <path d="M13 3.2v2.9h-2.9" />
+    </svg>
+  );
+}
+
 export function SparkleIcon({ size = 14, ...props }: IconProps) {
   return (
     <svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" {...props}>

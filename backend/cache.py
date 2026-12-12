@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 import time
 from collections import OrderedDict
 from typing import Any, Optional
@@ -34,6 +35,7 @@ class CacheManager:
         self._backend = "memory-fallback"
         self._memory: OrderedDict[str, tuple[float, str]] = OrderedDict()
         self._max_items = max_memory_items
+        self._lock = threading.Lock()
         self.hits = 0
         self.misses = 0
 
@@ -55,21 +57,23 @@ class CacheManager:
         full_key = key if key.startswith(CACHE_NAMESPACE) else f"{CACHE_NAMESPACE}{key}"
         if self._client is not None:
             raw = self._client.get(full_key)
-            if raw is not None:
-                self.hits += 1
-                return json.loads(raw)
-            self.misses += 1
+            with self._lock:
+                if raw is not None:
+                    self.hits += 1
+                    return json.loads(raw)
+                self.misses += 1
             return None
 
-        item = self._memory.get(full_key)
-        if item is not None:
-            expire_at, raw = item
-            if expire_at > time.time():
-                self._memory.move_to_end(full_key)
-                self.hits += 1
-                return json.loads(raw)
-            del self._memory[full_key]
-        self.misses += 1
+        with self._lock:
+            item = self._memory.get(full_key)
+            if item is not None:
+                expire_at, raw = item
+                if expire_at > time.time():
+                    self._memory.move_to_end(full_key)
+                    self.hits += 1
+                    return json.loads(raw)
+                del self._memory[full_key]
+            self.misses += 1
         return None
 
     def set_json(self, key: str, value: Any, ttl_seconds: int = 600) -> None:
@@ -79,10 +83,11 @@ class CacheManager:
             self._client.setex(full_key, ttl_seconds, raw)
             return
 
-        self._memory[full_key] = (time.time() + ttl_seconds, raw)
-        self._memory.move_to_end(full_key)
-        while len(self._memory) > self._max_items:
-            self._memory.popitem(last=False)
+        with self._lock:
+            self._memory[full_key] = (time.time() + ttl_seconds, raw)
+            self._memory.move_to_end(full_key)
+            while len(self._memory) > self._max_items:
+                self._memory.popitem(last=False)
 
     def clear(self) -> None:
         """安全清理：仅删除 chipswap 命名空间下的键，严禁调用 FLUSHDB 误伤共享 Redis"""
@@ -91,15 +96,19 @@ class CacheManager:
             if keys:
                 self._client.delete(*keys)
         else:
-            self._memory.clear()
+            with self._lock:
+                self._memory.clear()
 
     def stats(self) -> dict[str, Any]:
-        total = self.hits + self.misses
+        with self._lock:
+            hits = self.hits
+            misses = self.misses
+        total = hits + misses
         return {
             "backend": self._backend,
-            "hits": self.hits,
-            "misses": self.misses,
-            "hit_rate_pct": round((self.hits / total) * 100, 1) if total else 0.0,
+            "hits": hits,
+            "misses": misses,
+            "hit_rate_pct": round((hits / total) * 100, 1) if total else 0.0,
         }
 
 

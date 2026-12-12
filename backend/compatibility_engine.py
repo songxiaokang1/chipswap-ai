@@ -24,7 +24,9 @@ from backend.live_catalog import lookup_live_component, search_live_domestic_can
 from backend.workflow_engine import (
     build_bench_test_checklist,
     evaluate_package_match,
+    get_schema_for_category,
     get_verification_scope,
+    normalize_enum_field,
     normalize_package_preference,
 )
 
@@ -390,11 +392,31 @@ def parse_bom_bytes(content: bytes, filename: str) -> list[dict[str, Any]]:
         package = _pick_col(row, ["package", "footprint", "case", "封装", "封装规格", "封装形式"], "")
         manufacturer = _pick_col(row, ["manufacturer", "brand", "mfr", "厂商", "品牌", "制造商"], "")
         comment = _pick_col(row, ["comment", "description", "desc", "spec", "规格", "描述", "备注", "说明", "物料描述"], "")
-        qty = parse_quantity(_pick_col(row, ["quantity", "qty", "count", "数量", "用量", "单板用量"], "1"), row_errors)
+        raw_qty_str = _pick_col(row, ["quantity", "qty", "count", "数量", "用量", "单板用量"], "1")
+        qty = parse_quantity(raw_qty_str, row_errors)
 
         vin = parse_unit_float(_pick_col(row, ["design_vin_max", "vin_max", "工作电压", "supply_voltage"]), "voltage", "Design_Vin_Max", row_errors)
+        vin_min = parse_unit_float(_pick_col(row, ["design_vin_min", "vin_min", "最低输入电压"]), "voltage", "Design_Vin_Min", row_errors)
+        vin_mode_raw = _pick_col(row, ["vin_mode", "power_mode", "supply_mode", "供电模式", "电源模式", "输入模式"])
+        vin_mode_norm, vin_mode_err = normalize_enum_field("vin_mode", vin_mode_raw)
+        if vin_mode_err:
+            row_errors.append(vin_mode_err)
+        if vin is not None and vin <= 0:
+            row_errors.append(f"最高输入电压 Design_Vin_Max({vin}V) 必须大于 0V")
+        if vin_min is not None and vin_min <= 0:
+            row_errors.append(f"最低输入电压 Design_Vin_Min({vin_min}V) 必须大于 0V")
+        if vin is not None and vin_min is not None and vin_min > vin:
+            row_errors.append(f"最低输入电压 Design_Vin_Min({vin_min}V) 不能大于最高输入电压 Design_Vin_Max({vin}V)")
+        if vin_mode_norm == "range" and vin_min is None:
+            row_errors.append("波动输入模式 (vin_mode=range) 必须填写最低输入电压 Design_Vin_Min，禁止以最高电压替代低压边界")
         vout = parse_unit_float(_pick_col(row, ["vout_target", "输出电压", "target_vout"]), "voltage", "Vout_Target", row_errors)
         iload = parse_unit_float(_pick_col(row, ["iload_a", "负载电流", "load_current"]), "current", "Iload_A", row_errors)
+        cout_norm, cout_err = normalize_enum_field("cout_type", _pick_col(row, ["cout_type", "输出电容类型", "cap_type"]))
+        if cout_err:
+            row_errors.append(cout_err)
+        en_norm, en_err = normalize_enum_field("en_net", _pick_col(row, ["en_net", "使能网络", "enable_net"]))
+        if en_err:
+            row_errors.append(en_err)
 
         # 若 BOM 未提供显式工况列，尝试从 Comment/描述中保守抽取隐含工况
         inferred_fields: list[str] = []
@@ -418,16 +440,19 @@ def parse_bom_bytes(content: bytes, filename: str) -> list[dict[str, Any]]:
                 "manufacturer": manufacturer,
                 "package": package,
                 "quantity": qty,
+                "raw_quantity": raw_qty_str,
                 "comment": comment,
+                "vin_mode": vin_mode_norm,
                 "design_vin_max": vin,
+                "design_vin_min": vin_min,
                 "vout_target": vout,
                 "iload_a": iload,
                 "tamb_c": parse_unit_float(_pick_col(row, ["tamb_c", "环境温度", "ambient_temp"]), "temp", "Tamb_C", row_errors),
                 "rtop_kohm": parse_unit_float(_pick_col(row, ["rtop_kohm", "反馈上电阻", "r_top"]), "resistance_kohm", "Rtop_kohm", row_errors),
                 "rbot_kohm": parse_unit_float(_pick_col(row, ["rbot_kohm", "反馈下电阻", "r_bot"]), "resistance_kohm", "Rbot_kohm", row_errors),
                 "inductor_uh": parse_unit_float(_pick_col(row, ["inductor_uh", "电感值", "l_uh"]), "inductance_uh", "Inductor_uH", row_errors),
-                "cout_type": _pick_col(row, ["cout_type", "输出电容类型", "cap_type"]),
-                "en_net": _pick_col(row, ["en_net", "使能网络", "enable_net"]),
+                "cout_type": cout_norm,
+                "en_net": en_norm,
                 "mcu_io_v": parse_unit_float(_pick_col(row, ["mcu_io_v", "控制电平", "io_voltage"]), "voltage", "MCU_IO_V", row_errors),
                 "inferred_fields": inferred_fields,
                 "input_errors": row_errors,
@@ -468,16 +493,36 @@ def _pinouts_map(comp: Component) -> dict[int, dict[str, Any]]:
 
 
 def _component_fingerprint(comp: Component) -> str:
+    # BE-06：将证据文件、页数、核验来源与规格定位文本纳入指纹，确保更新 PDF/页数/定位后缓存立即失效
     parts = [
         f"{comp.mpn}|{comp.package}|{comp.pin_count}|{comp.unit_price_cny}|"
-        f"{getattr(comp, 'verification_status', 'VERIFIED')}|{getattr(comp, 'partial_pinout', False)}"
+        f"{getattr(comp, 'verification_status', 'VERIFIED')}|{getattr(comp, 'partial_pinout', False)}|"
+        f"{getattr(comp, 'datasheet_file', '')}|{getattr(comp, 'datasheet_pages', 0)}|"
+        f"{getattr(comp, 'verified_by', '')}|{getattr(comp, 'integrity_notes', '')}"
     ]
     for s in comp.specs:
-        parts.append(f"S:{s.param_key}={s.value_num}:{s.value_text}:{s.page_number}")
+        parts.append(
+            f"S:{s.param_key}={s.value_num}:{s.value_text}:{s.page_number}:"
+            f"{getattr(s, 'keyword', '')}:{getattr(s, 'snippet', '')}"
+        )
     for p in comp.pinouts:
         parts.append(f"P:{p.pin_number}={p.pin_name}:{p.canonical_role}:{p.page_number}")
     import hashlib
     return hashlib.sha256(";".join(sorted(parts)).encode("utf-8")).hexdigest()[:16]
+
+
+def get_missing_required_conditions(category: str | None, subcircuit: dict[str, Any] | None) -> list[str]:
+    """BE-02：直比接口与 BOM 流程共用的必填工况门禁检查"""
+    sub = subcircuit or {}
+    schema_fields = get_schema_for_category(category)
+    missing: list[str] = []
+    for sf in schema_fields:
+        if not sf.get("required"):
+            continue
+        fval = sub.get(sf["key"])
+        if fval is None or (isinstance(fval, str) and not fval.strip()):
+            missing.append(sf["key"])
+    return missing
 
 
 def _call_maas_engineering_advice(orig_mpn: str, cand_mpn: str, status: str, issues: list[str], eco_patches: list[dict[str, Any]]) -> str | None:
@@ -745,9 +790,9 @@ def evaluate_pair(
             escalate(chk["status"])
     if ca_res["mod_level"] > 0 or ca_res["has_sub_yellow"] or partial_pinout:
         escalate("YELLOW")
-        for w in ca_res["unpatched_warnings"]:
-            if w not in issues:
-                issues.append(w)
+    for w in ca_res["unpatched_warnings"]:
+        if w not in issues:
+            issues.append(w)
 
     # 最终可采纳标志必须同时满足总状态与 CA-ZDSA 门禁
     can_zero_mod = bool(severity == "GREEN" and ca_res["can_adopt_zero_mod"])
@@ -769,10 +814,17 @@ def evaluate_pair(
     else:
         used_maas = False
         if severity == "GREEN":
-            advice = (
-                f"【L0 零改板预审通过】封装 {cand.package} 全引脚同构、推荐工作边界与热降额均通过确定性校验，"
-                "原理图与 PCB 零改动（量产切换前建议做常规上电与温升确认）。"
-            )
+            thermal_chk = next((c for c in ca_res["subcircuit_checks"] if c.get("rule_id") == "R_THERMAL_SOA"), None)
+            if thermal_chk and thermal_chk.get("status") == "GREEN":
+                advice = (
+                    f"【L0 零改板预审通过】封装 {cand.package} 全引脚同构、推荐工作边界与热降额均通过确定性校验，"
+                    "原理图与 PCB 零改动（量产切换前建议做常规上电与温升确认）。"
+                )
+            else:
+                advice = (
+                    f"【L0 零改板预审通过】封装 {cand.package} 全引脚同构与推荐工作边界通过确定性校验"
+                    "（当前品类不适用功率热结温模型，量产切换前建议做常规上电确认）。"
+                )
         elif severity == "REVIEW_REQUIRED":
             advice = "【待工程复核 · 禁止自动采纳】" + "；".join(issues) + "。"
         elif severity == "YELLOW":
@@ -792,11 +844,15 @@ def evaluate_pair(
         "orig_package": orig.package,
         "orig_price_cny": orig.unit_price_cny,
         "orig_pdf": orig.datasheet_file,
+        "orig_pdf_pages": int(orig.datasheet_pages or 3),
+        "orig_is_demo_pdf": (orig.verified_by == "seed-demo-reference") or ("内置演示参考" in (orig.integrity_notes or "")),
         "cand_mpn": cand.mpn,
         "cand_manufacturer": cand.manufacturer,
         "cand_package": cand.package,
         "cand_price_cny": cand.unit_price_cny,
         "cand_pdf": cand.datasheet_file,
+        "cand_pdf_pages": int(cand.datasheet_pages or 3),
+        "cand_is_demo_pdf": (cand.verified_by == "seed-demo-reference") or ("内置演示参考" in (cand.integrity_notes or "")),
         "cand_verification_status": cand_vstatus,
         "category": orig.category,
         "status": severity,
@@ -1371,9 +1427,35 @@ def audit_bom(
             )
             continue
 
-        priced_items_count += 1
+        # F01 + BE-02：按解析出的器件品类严格校验必填工况字段（与 /api/compare 共用同一门禁）
+        missing_req_keys = get_missing_required_conditions(orig.category, item)
+        if missing_req_keys:
+            item["missing_required_fields"] = missing_req_keys
+            miss_msg = f"缺少必填工况字段: {', '.join(missing_req_keys)}（禁止自动采纳，请补全后复审）"
+            row_errs.append(miss_msg)
+            # 同步汇总到 input_errors_summary
+            existing_err_entry = next(
+                (e for e in input_errors_summary if e.get("row_number") == item.get("row_number") and e.get("mpn") == item.get("mpn", "")),
+                None,
+            )
+            if existing_err_entry is not None:
+                existing_err_entry["errors"].append(miss_msg)
+            else:
+                input_errors_summary.append(
+                    {
+                        "row_number": item.get("row_number"),
+                        "designator": item.get("designator", ""),
+                        "mpn": item.get("mpn", ""),
+                        "errors": [miss_msg],
+                    }
+                )
+
+        has_qty_error = any("Quantity" in e or "数量" in e for e in row_errs)
+        item["has_quantity_error"] = has_qty_error
         qty = item["quantity"]
-        cost_before += orig.unit_price_cny * qty
+        if not has_qty_error:
+            priced_items_count += 1
+            cost_before += orig.unit_price_cny * qty
 
         domestic_cands = (
             db.query(Component)
@@ -1409,7 +1491,23 @@ def audit_bom(
         adopted = False
         item_note: str | None = None
         if best:
+            # F01 + F05：缺失必填工况或存在输入解析错误时，同步降级整行所有候选（best 与 all_candidates 100% 一致），严禁自动采纳
+            blocked_by_input = bool(missing_req_keys or row_errs)
+            if blocked_by_input:
+                patched_evals: list[dict[str, Any]] = []
+                for ev_item in evaluations:
+                    ev_copy = dict(ev_item)
+                    ev_copy["can_adopt_zero_mod"] = False
+                    ev_copy["can_adopt_max_saving"] = False
+                    if ev_copy["status"] != "RED":
+                        ev_copy["status"] = "REVIEW_REQUIRED"
+                    patched_evals.append(ev_copy)
+                evaluations = patched_evals
+                best = evaluations[0]
+                item_note = "；".join(row_errs)
+
             st = best["status"]
+
             if st == "GREEN":
                 green_c += 1
             elif st == "YELLOW":
@@ -1419,27 +1517,31 @@ def audit_bom(
             else:
                 red_c += 1
 
-            # 严格按模式可采纳门禁决策（L2 绝不自动采纳，保持人工复核标识）
-            if norm_mode == "zero_mod" and best["can_adopt_zero_mod"]:
-                adopted = True
-            elif norm_mode == "max_saving" and best["can_adopt_max_saving"]:
-                adopted = True
+            # 严格按模式可采纳门禁决策（L2 及缺参/错误输入绝不自动采纳）
+            if not blocked_by_input:
+                if norm_mode == "zero_mod" and best["can_adopt_zero_mod"]:
+                    adopted = True
+                elif norm_mode == "max_saving" and best["can_adopt_max_saving"]:
+                    adopted = True
 
-            if adopted:
-                adopted_c += 1
-                cost_after += best["cand_price_cny"] * qty
-                eco_patch_total += len([p for p in best.get("eco_patches", []) if p.get("verified")])
-            else:
-                cost_after += orig.unit_price_cny * qty
+            if not has_qty_error:
+                if adopted:
+                    adopted_c += 1
+                    cost_after += best["cand_price_cny"] * qty
+                    eco_patch_total += len([p for p in best.get("eco_patches", []) if p.get("verified")])
+                else:
+                    cost_after += orig.unit_price_cny * qty
         else:
             unmatched_c += 1
             st = "UNMATCHED"
-            cost_after += orig.unit_price_cny * qty
+            if not has_qty_error:
+                cost_after += orig.unit_price_cny * qty
             if filtered_out_all:
                 item_note = "当前封装硬过滤条件下无候选料，建议切换为偏好加权或放宽封装选择"
 
         entry_obj: dict[str, Any] = {
             "bom_item": item,
+            "item_uid": item.get("item_uid") or f"{item.get('designator', '')}-{item.get('mpn', '')}",
             "matched": True,
             "adopted": adopted,
             "best_status": st,

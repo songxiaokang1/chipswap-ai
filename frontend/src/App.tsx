@@ -1,13 +1,15 @@
 import {
   lazy,
-  startTransition,
   Suspense,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import {
+  deepVerifyLivePair,
   fetchComponents,
   fetchConditionSchema,
   fetchHealth,
@@ -15,18 +17,18 @@ import {
   prescreenFile,
   runConfirmedAudit,
 } from "./api";
-import { AuditResultPanel } from "./components/AuditResultPanel";
-import { ConditionPanel } from "./components/ConditionPanel";
-import { EvidencePanel } from "./components/EvidencePanel";
+import { ConfirmStage } from "./components/ConfirmStage";
+import { DeliveryStage } from "./components/DeliveryStage";
 import { XIcon } from "./components/Icons";
-import { StepHeader } from "./components/StepHeader";
+import { type DraftSourceKind, PrescreenStage } from "./components/PrescreenStage";
+import { StepHeader, type WorkflowStage } from "./components/StepHeader";
 import { TopBar } from "./components/TopBar";
 import type {
+  AuditEntry,
   AvailablePackages,
   CandidateEvaluation,
   ComponentRecord,
   ConfirmedAuditResponse,
-  EntryMode,
   HealthResponse,
   ModTolerance,
   PackageFilterMode,
@@ -46,6 +48,23 @@ const ComponentLibraryTab = lazy(() =>
 );
 
 type DrawerMode = "none" | "library" | "ingest";
+
+interface AuditSnapshot {
+  draftVersion: number;
+  response: ConfirmedAuditResponse;
+}
+
+const STAGE_HASH: Record<WorkflowStage, string> = {
+  1: "#prescreen",
+  2: "#confirm",
+  3: "#delivery",
+};
+
+function parseStageFromHash(hash: string): WorkflowStage {
+  if (hash === "#delivery") return 3;
+  if (hash === "#confirm") return 2;
+  return 1;
+}
 
 const EMPTY_PACKAGES: AvailablePackages = {
   compact_smd: [],
@@ -110,6 +129,9 @@ function dtoToWorkingItems(dtos: PrescreenItemDto[]): WorkingItem[] {
       typical_defaults: d.typical_defaults,
       package: d.package,
       quantity: d.quantity,
+      raw_quantity: d.raw_quantity ?? null,
+      row_number: d.row_number ?? null,
+      input_errors: d.input_errors ?? [],
       matched_in_db: d.matched_in_db,
       matched_category: d.matched_category,
       selected: d.selected_by_default,
@@ -135,6 +157,7 @@ function buildDefaultEvidence(cand: CandidateEvaluation | null): PdfEvidenceFocu
       valueText: keyParam.cand.value,
       snippet: keyParam.cand.snippet,
       side: "cand",
+      paramKey: keyParam.param_key,
     };
   }
   return {
@@ -149,15 +172,31 @@ function buildDefaultEvidence(cand: CandidateEvaluation | null): PdfEvidenceFocu
 }
 
 export default function App() {
+  // ===== 0. 全局外壳与元数据 =====
   const [drawer, setDrawer] = useState<DrawerMode>("none");
+  const [drawerClosing, setDrawerClosing] = useState(false);
+  const drawerCloseTimerRef = useRef<number | null>(null);
+
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [components, setComponents] = useState<ComponentRecord[]>([]);
   const [availablePackages, setAvailablePackages] = useState<AvailablePackages>(EMPTY_PACKAGES);
+  const [notice, setNotice] = useState<{ tone: "info" | "warn" | "error"; text: string } | null>(
+    null
+  );
 
-  const [entryMode, setEntryMode] = useState<EntryMode>("prescreen");
-  const [sourceLabel, setSourceLabel] = useState("工业控制板演示 BOM");
+  // ===== 1. 阶段导航状态 =====
+  const [stage, setStage] = useState<WorkflowStage>(1);
+  const stageRef = useRef<WorkflowStage>(1);
+  const stageFadeRef = useRef<HTMLDivElement>(null);
+  const renderedStageRef = useRef<WorkflowStage>(1);
+
+  // ===== 2. 工作草稿状态 =====
+  const [draftVersion, setDraftVersion] = useState(0);
+  const draftVersionRef = useRef(0);
+  const [sourceKind, setSourceKind] = useState<DraftSourceKind>("none");
+  const [sourceLabel, setSourceLabel] = useState("");
+  const [filteredPassiveCount, setFilteredPassiveCount] = useState(0);
   const [selectedSingleMpn, setSelectedSingleMpn] = useState("MP2359DJ-LF-Z");
-
   const [items, setItems] = useState<WorkingItem[]>([]);
   const [activeUid, setActiveUid] = useState("");
   const [lastPdfFile, setLastPdfFile] = useState<File | null>(null);
@@ -170,14 +209,25 @@ export default function App() {
   const [filterMode, setFilterMode] = useState<PackageFilterMode>("soft_boost");
   const [modTolerance, setModTolerance] = useState<ModTolerance>("L1");
 
-  const [prescreenBusy, setPrescreenBusy] = useState(false);
+  // ===== 3. 在途请求状态（独立序列号防乱序） =====
+  const [prescreenPending, setPrescreenPending] = useState<"upload" | "demo" | null>(null);
+  const prescreenBusy = prescreenPending !== null;
+  const [singleSchemaBusy, setSingleSchemaBusy] = useState(false);
   const [auditBusy, setAuditBusy] = useState(false);
-  const [workflowStep, setWorkflowStep] = useState<1 | 2 | 3>(1);
-  const [notice, setNotice] = useState<{ tone: "info" | "warn" | "error"; text: string } | null>(
+  const [deepVerifyBusy, setDeepVerifyBusy] = useState(false);
+  const [prescreenError, setPrescreenError] = useState<{ text: string; canRetry: boolean } | null>(
     null
   );
+  const [auditError, setAuditError] = useState<string | null>(null);
 
-  const [auditResult, setAuditResult] = useState<ConfirmedAuditResponse | null>(null);
+  const prescreenSeqRef = useRef(0);
+  const singleSchemaSeqRef = useRef(0);
+  const auditSeqRef = useRef(0);
+  const retryPrescreenRef = useRef<(() => void) | null>(null);
+
+  // ===== 4. 已完成的审查快照与交付查看状态 =====
+  const [auditSnapshot, setAuditSnapshot] = useState<AuditSnapshot | null>(null);
+  const [deliveryActiveUid, setDeliveryActiveUid] = useState("");
   const [selectedCandMpn, setSelectedCandMpn] = useState<string | null>(null);
   const [activeRuleId, setActiveRuleId] = useState<string | null>(null);
   const [evidenceFocus, setEvidenceFocus] = useState<PdfEvidenceFocus | null>(null);
@@ -187,6 +237,102 @@ export default function App() {
     () => components.filter((c) => c.origin_type === "imported"),
     [components]
   );
+
+  // ===== 派生状态（唯一真相源） =====
+  const selectedItems = useMemo(
+    () => (sourceKind === "single" ? items : items.filter((i) => i.selected)),
+    [items, sourceKind]
+  );
+
+  const hasValidSnapshot = Boolean(auditSnapshot && auditSnapshot.draftVersion === draftVersion);
+  const canEnterStep2 = !prescreenBusy && !singleSchemaBusy && selectedItems.length > 0;
+  const canEnterStep3 = hasValidSnapshot;
+  const canExport = stage === 3 && hasValidSnapshot;
+
+  useLayoutEffect(() => {
+    if (renderedStageRef.current === stage) return;
+    renderedStageRef.current = stage;
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+
+    const fade = stageFadeRef.current?.animate?.(
+      [{ opacity: 0.16 }, { opacity: 0 }],
+      { duration: 140, easing: "cubic-bezier(0.23, 1, 0.32, 1)" }
+    );
+    return () => fade?.cancel();
+  }, [stage]);
+
+  const canEnterStep2Ref = useRef(canEnterStep2);
+  const canEnterStep3Ref = useRef(canEnterStep3);
+  useEffect(() => {
+    canEnterStep2Ref.current = canEnterStep2;
+    canEnterStep3Ref.current = canEnterStep3;
+  }, [canEnterStep2, canEnterStep3]);
+
+  // 统一导航函数：更新 stage、方向与浏览器历史
+  const navigateToStage = useCallback(
+    (next: WorkflowStage, opts?: { replaceHistory?: boolean; skipHistory?: boolean }) => {
+      if (next === stageRef.current) return;
+      stageRef.current = next;
+      setStage(next);
+      if (!opts?.skipHistory) {
+        const hash = STAGE_HASH[next];
+        if (opts?.replaceHistory) {
+          window.history.replaceState({ stage: next }, "", hash);
+        } else {
+          window.history.pushState({ stage: next }, "", hash);
+        }
+      }
+    },
+    []
+  );
+
+  // 草稿变更时统一递增版本并立即废止在途审查和旧快照
+  const bumpDraftVersion = useCallback(() => {
+    draftVersionRef.current += 1;
+    setDraftVersion(draftVersionRef.current);
+    auditSeqRef.current += 1;
+    setAuditBusy(false);
+    setAuditError(null);
+    setAuditSnapshot(null);
+  }, []);
+
+  // 抽屉平滑开合
+  const openDrawer = useCallback((mode: Exclude<DrawerMode, "none">) => {
+    if (drawerCloseTimerRef.current !== null) {
+      window.clearTimeout(drawerCloseTimerRef.current);
+      drawerCloseTimerRef.current = null;
+    }
+    setDrawerClosing(false);
+    setDrawer(mode);
+  }, []);
+
+  const closeDrawer = useCallback(() => {
+    if (drawer === "none" || drawerClosing) return;
+    setDrawerClosing(true);
+    drawerCloseTimerRef.current = window.setTimeout(() => {
+      setDrawer("none");
+      setDrawerClosing(false);
+      drawerCloseTimerRef.current = null;
+    }, 190);
+  }, [drawer, drawerClosing]);
+
+  useEffect(() => {
+    return () => {
+      if (drawerCloseTimerRef.current !== null) {
+        window.clearTimeout(drawerCloseTimerRef.current);
+      }
+    };
+  }, []);
+
+  // ESC 关闭右侧玻璃抽屉
+  useEffect(() => {
+    if (drawer === "none") return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") closeDrawer();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [closeDrawer, drawer]);
 
   const refreshMeta = useCallback(async () => {
     try {
@@ -203,261 +349,267 @@ export default function App() {
     }
   }, []);
 
-  const executeAudit = useCallback(
-    async (
-      targetItems: WorkingItem[],
-      tol: ModTolerance,
-      policy: PackagePolicy,
-      prefSet: Set<string>,
-      fMode: PackageFilterMode,
-      srcName: string,
-      focusMpn?: string
-    ) => {
-      if (targetItems.length === 0) return;
-      setAuditBusy(true);
-      setNotice(null);
-      try {
-        const res = await runConfirmedAudit({
-          items: targetItems.map((it) => ({
-            designator: it.designator,
-            mpn: it.mpn,
-            lcsc_code: it.lcsc_code || "",
-            package: it.package,
-            quantity: it.quantity,
-            subcircuit: it.subcircuit,
-          })),
-          mod_tolerance: tol,
-          package_preference: {
-            policy,
-            preferred_packages: Array.from(prefSet),
-            filter_mode: fMode,
-          },
-          source_name: srcName,
-        });
-        startTransition(() => {
-          setAuditResult(res);
-          setWorkflowStep(3);
-          const matchEntry =
-            (focusMpn
-              ? res.items.find(
-                  (e) => e.bom_item.mpn === focusMpn && (e.best_candidate || e.best_status === "GREEN")
-                )
-              : null) ??
-            res.items.find((e) => e.best_candidate && e.best_status === "GREEN") ??
-            res.items.find((e) => Boolean(e.best_candidate)) ??
-            res.items[0];
-          if (matchEntry) {
-            const matchedWorking = targetItems.find(
-              (t) =>
-                t.designator === matchEntry.bom_item.designator && t.mpn === matchEntry.bom_item.mpn
-            );
-            if (matchedWorking) setActiveUid(matchedWorking.uid);
-          }
-          const best = matchEntry?.best_candidate ?? null;
-          setSelectedCandMpn(best?.cand_mpn ?? null);
-          setActiveRuleId(null);
-          setEvidenceFocus(buildDefaultEvidence(best));
-          if (res.input_errors_summary && res.input_errors_summary.length > 0) {
-            const detail = res.input_errors_summary
-              .map(
-                (item) =>
-                  `第${item.row_number ?? "?"}行 ${item.designator}(${item.mpn}): ${item.errors.join("；")}`
-              )
-              .join(" | ");
-            setNotice({
-              tone: "warn",
-              text: `检测到 ${res.input_errors_summary.length} 项输入参数解析异常（已阻断自动采纳）：${detail}`,
-            });
-          }
-        });
-        fetchHealth().then(setHealth).catch(() => undefined);
-      } catch (err) {
-        setNotice({
-          tone: "error",
-          text: err instanceof Error ? err.message : "确定性预审执行失败",
-        });
-      } finally {
-        setAuditBusy(false);
-      }
-    },
-    []
-  );
-
+  // 初始化：只拉取元数据与封装目录，绝不自动加载演示板或自动发起审查；刷新时强制回到阶段 1
   useEffect(() => {
     let alive = true;
+    window.history.replaceState({ stage: 1 }, "", STAGE_HASH[1]);
     (async () => {
-      setPrescreenBusy(true);
       try {
-        const [h, comps, schema, demoPre] = await Promise.all([
+        const [h, comps, schema] = await Promise.all([
           fetchHealth(),
           fetchComponents(),
           fetchConditionSchema(),
-          prescreenDemo(),
         ]);
         if (!alive) return;
         setHealth(h);
         setComponents(comps);
         setAvailablePackages(schema.available_packages);
-        const mapped = dtoToWorkingItems(demoPre.detected_items);
-        setItems(mapped);
-        const u2 = mapped.find((m) => m.mpn === "MP2359DJ-LF-Z") ?? mapped[0];
-        if (u2) setActiveUid(u2.uid);
-        await executeAudit(
-          mapped.filter((m) => m.selected),
-          "L1",
-          "strict_same",
-          new Set(["SOT-23-6", "SOIC-8"]),
-          "soft_boost",
-          "demo_industrial_controller_bom.csv",
-          u2?.mpn
-        );
+        const firstImported = comps.find((c) => c.origin_type === "imported");
+        if (firstImported) {
+          setSelectedSingleMpn((prev) =>
+            comps.some((c) => c.mpn === prev && c.origin_type === "imported")
+              ? prev
+              : firstImported.mpn
+          );
+        }
       } catch (err) {
         if (!alive) return;
         setNotice({
           tone: "error",
           text: err instanceof Error ? err.message : "初始化连接后端失败，请确认服务已启动",
         });
-      } finally {
-        if (alive) setPrescreenBusy(false);
       }
     })();
     return () => {
       alive = false;
     };
-  }, [executeAudit]);
+  }, []);
 
-  // ESC 关闭右侧玻璃抽屉
+  // 浏览器前进 / 后退同步：若目标步骤缺少上下文则自动回落至最近有效步骤
   useEffect(() => {
-    if (drawer === "none") return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setDrawer("none");
+    const onPopState = (e: PopStateEvent) => {
+      const rawStage: WorkflowStage =
+        e.state?.stage === 1 || e.state?.stage === 2 || e.state?.stage === 3
+          ? e.state.stage
+          : parseStageFromHash(window.location.hash);
+
+      let resolved: WorkflowStage = rawStage;
+      if (resolved === 3 && !canEnterStep3Ref.current) {
+        resolved = canEnterStep2Ref.current ? 2 : 1;
+      }
+      if (resolved === 2 && !canEnterStep2Ref.current) {
+        resolved = 1;
+      }
+
+      if (resolved !== rawStage) {
+        window.history.replaceState({ stage: resolved }, "", STAGE_HASH[resolved]);
+      }
+      navigateToStage(resolved, { skipHistory: true });
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [drawer]);
 
-  const loadSingleMpnSchema = useCallback(async (mpn: string) => {
-    setSelectedSingleMpn(mpn);
-    setSourceLabel(`单颗精准选型 · ${mpn}`);
-    try {
-      const schemaRes = await fetchConditionSchema({ mpn });
-      const fields = schemaRes.fields ?? [];
-      const preset = SINGLE_PRESETS[mpn] ?? {};
-      const subcircuit: Record<string, string | number | null> = {};
-      const fieldMeta: WorkingItem["fieldMeta"] = {};
-      for (const f of fields) {
-        if (preset[f.key] !== undefined) {
-          subcircuit[f.key] = preset[f.key];
-          fieldMeta[f.key] = { source: "manual", confidence: "high" };
-        } else if (f.default_value !== null) {
-          subcircuit[f.key] = f.default_value;
-          fieldMeta[f.key] = { source: "default", confidence: "medium" };
-        } else {
-          subcircuit[f.key] = null;
-          fieldMeta[f.key] = {
-            source: f.required ? "missing" : "optional_empty",
-            confidence: "low",
-          };
-        }
-      }
-      const singleItem: WorkingItem = {
-        uid: `single-${mpn}`,
-        designator: "U1",
-        mpn: schemaRes.component?.mpn ?? mpn,
-        package: schemaRes.component?.package ?? "",
-        quantity: 1,
-        matched_in_db: Boolean(schemaRes.component),
-        matched_category: schemaRes.category,
-        selected: true,
-        subcircuit,
-        fieldMeta,
-        condition_schema: fields,
-      };
-      setItems([singleItem]);
-      setActiveUid(singleItem.uid);
-    } catch (err) {
-      setNotice({
-        tone: "error",
-        text: err instanceof Error ? err.message : "加载器件工况 Schema 失败",
-      });
-    }
-  }, []);
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [navigateToStage]);
 
-  const handleLoadDemoPrescreen = useCallback(async () => {
-    setPrescreenBusy(true);
-    setNotice(null);
-    try {
-      const res = await prescreenDemo();
-      const mapped = dtoToWorkingItems(res.detected_items);
-      setEntryMode("prescreen");
-      setSourceLabel("工业控制板演示 BOM");
-      setItems(mapped);
-      setLastPdfFile(null);
-      setPdfPageInfo(null);
-      const u2 = mapped.find((m) => m.mpn === "MP2359DJ-LF-Z") ?? mapped[0];
-      if (u2) setActiveUid(u2.uid);
-    } catch (err) {
-      setNotice({
-        tone: "error",
-        text: err instanceof Error ? err.message : "加载演示预筛失败",
-      });
-    } finally {
-      setPrescreenBusy(false);
-    }
-  }, []);
-
-  const handleEntryModeChange = useCallback(
-    (mode: EntryMode) => {
-      setEntryMode(mode);
-      setNotice(null);
-      if (mode === "single") {
-        loadSingleMpnSchema(selectedSingleMpn);
-      } else if (items.length <= 1) {
-        handleLoadDemoPrescreen();
-      }
+  // 顶部三步进度条点击跳转
+  const handleNavigateStep = useCallback(
+    (target: WorkflowStage) => {
+      if (target === 2 && !canEnterStep2) return;
+      if (target === 3 && !canEnterStep3) return;
+      navigateToStage(target);
     },
-    [handleLoadDemoPrescreen, items.length, loadSingleMpnSchema, selectedSingleMpn]
+    [canEnterStep2, canEnterStep3, navigateToStage]
   );
 
-  const runPrescreenFile = useCallback(async (file: File, page = 1) => {
-    setPrescreenBusy(true);
-    setWorkflowStep(1);
-    setAuditResult(null);
-    setSelectedCandMpn(null);
-    setEvidenceFocus(null);
+  // ===== 阶段 1 入口动作 =====
+
+  // 入口 A：单颗选型（立即废止旧草稿和在途请求，加载期间清空旧 BOM 防止误提交）
+  const loadSingleMpnSchema = useCallback(
+    async (mpn: string) => {
+      if (!mpn) return;
+      bumpDraftVersion();
+      prescreenSeqRef.current += 1;
+      const schemaSeq = ++singleSchemaSeqRef.current;
+
+      setPrescreenPending(null);
+      setPrescreenError(null);
+      setNotice(null);
+      setSelectedSingleMpn(mpn);
+      setSourceKind("single");
+      setSourceLabel(`单颗精准选型 · ${mpn}`);
+      setFilteredPassiveCount(0);
+      setLastPdfFile(null);
+      setPdfPageInfo(null);
+      setItems([]);
+      setActiveUid("");
+      setSingleSchemaBusy(true);
+
+      retryPrescreenRef.current = () => {
+        void loadSingleMpnSchema(mpn);
+      };
+
+      try {
+        const schemaRes = await fetchConditionSchema({ mpn });
+        if (schemaSeq !== singleSchemaSeqRef.current) return;
+
+        const fields = schemaRes.fields ?? [];
+        const preset = SINGLE_PRESETS[mpn] ?? {};
+        const subcircuit: Record<string, string | number | null> = {};
+        const fieldMeta: WorkingItem["fieldMeta"] = {};
+        for (const f of fields) {
+          if (preset[f.key] !== undefined) {
+            subcircuit[f.key] = preset[f.key];
+            fieldMeta[f.key] = { source: "manual", confidence: "high" };
+          } else if (f.default_value !== null) {
+            subcircuit[f.key] = f.default_value;
+            fieldMeta[f.key] = { source: "default", confidence: "medium" };
+          } else {
+            subcircuit[f.key] = null;
+            fieldMeta[f.key] = {
+              source: f.required ? "missing" : "optional_empty",
+              confidence: "low",
+            };
+          }
+        }
+        const comp = schemaRes.component;
+        const singleItem: WorkingItem = {
+          uid: `U1-${mpn}-single-${schemaSeq}`,
+          designator: "U1",
+          mpn,
+          package: comp?.package ?? "",
+          quantity: 1,
+          matched_in_db: Boolean(comp),
+          matched_category: comp?.category ?? schemaRes.category,
+          selected: true,
+          subcircuit,
+          fieldMeta,
+          condition_schema: fields,
+        };
+        setItems([singleItem]);
+        setActiveUid(singleItem.uid);
+      } catch (err) {
+        if (schemaSeq !== singleSchemaSeqRef.current) return;
+        setPrescreenError({
+          text: err instanceof Error ? err.message : `加载 ${mpn} 工况 Schema 失败`,
+          canRetry: true,
+        });
+      } finally {
+        if (schemaSeq === singleSchemaSeqRef.current) {
+          setSingleSchemaBusy(false);
+        }
+      }
+    },
+    [bumpDraftVersion]
+  );
+
+  // 入口 B：载入演示板（仅填充草稿，绝不跳交付页，也不自动执行预审）
+  const handleLoadDemoPrescreen = useCallback(async () => {
+    bumpDraftVersion();
+    singleSchemaSeqRef.current += 1;
+    const reqSeq = ++prescreenSeqRef.current;
+
+    setSingleSchemaBusy(false);
+    setPrescreenPending("demo");
+    setPrescreenError(null);
     setNotice(null);
+
+    retryPrescreenRef.current = () => {
+      void handleLoadDemoPrescreen();
+    };
+
     try {
-      const res = await prescreenFile(file, page);
-      setSourceLabel(file.name);
-      if (res.pdf_total_pages && res.pdf_page_scanned) {
-        setLastPdfFile(file);
-        setPdfPageInfo({ current: res.pdf_page_scanned, total: res.pdf_total_pages });
-      } else {
-        setLastPdfFile(null);
-        setPdfPageInfo(null);
-      }
-      if (res.prescreen_mode === "offline_fallback" || res.detected_items.length === 0) {
-        setNotice({ tone: "warn", text: res.message });
-        return;
-      }
+      const res = await prescreenDemo();
+      if (reqSeq !== prescreenSeqRef.current) return;
       const mapped = dtoToWorkingItems(res.detected_items);
+      setSourceKind("demo");
+      setSourceLabel("工业控制板演示 BOM");
+      setFilteredPassiveCount(res.filtered_passive_count ?? 0);
+      setLastPdfFile(null);
+      setPdfPageInfo(null);
       setItems(mapped);
-      if (mapped[0]) setActiveUid(mapped[0].uid);
-      setWorkflowStep(2);
-      setNotice({ tone: "info", text: res.message });
+      const u2 = mapped.find((m) => m.mpn === "MP2359DJ-LF-Z") ?? mapped[0];
+      setActiveUid(u2?.uid ?? "");
     } catch (err) {
-      setNotice({
-        tone: "error",
-        text: err instanceof Error ? err.message : "粗筛解析失败",
+      if (reqSeq !== prescreenSeqRef.current) return;
+      setPrescreenError({
+        text: err instanceof Error ? err.message : "加载演示草稿失败，请检查后端连接",
+        canRetry: true,
       });
     } finally {
-      setPrescreenBusy(false);
+      if (reqSeq === prescreenSeqRef.current) {
+        setPrescreenPending(null);
+      }
     }
-  }, []);
+  }, [bumpDraftVersion]);
+
+  // 入口 C：上传 BOM / 原理图档（离线降级或无有效器件时保留原草稿，确保来源与列表同源）
+  const runPrescreenFile = useCallback(
+    async (file: File, page = 1) => {
+      singleSchemaSeqRef.current += 1;
+      const reqSeq = ++prescreenSeqRef.current;
+
+      setSingleSchemaBusy(false);
+      setPrescreenPending("upload");
+      setPrescreenError(null);
+      setNotice(null);
+
+      retryPrescreenRef.current = () => {
+        void runPrescreenFile(file, page);
+      };
+
+      try {
+        const res = await prescreenFile(file, page);
+        if (reqSeq !== prescreenSeqRef.current) return;
+
+        if (res.pdf_total_pages && res.pdf_page_scanned) {
+          setLastPdfFile(file);
+          setPdfPageInfo({ current: res.pdf_page_scanned, total: res.pdf_total_pages });
+        } else {
+          setLastPdfFile(null);
+          setPdfPageInfo(null);
+        }
+
+        if (res.prescreen_mode === "offline_fallback" || res.detected_items.length === 0) {
+          setPrescreenError({
+            text: `${file.name}：${res.message}（当前草稿来源与器件列表保持不变）`,
+            canRetry: true,
+          });
+          return;
+        }
+
+        // 原子切换到新文件草稿并失效旧快照
+        bumpDraftVersion();
+        const mapped = dtoToWorkingItems(res.detected_items);
+        setSourceKind("upload");
+        setSourceLabel(file.name);
+        setFilteredPassiveCount(res.filtered_passive_count ?? 0);
+        setItems(mapped);
+        setActiveUid(mapped[0]?.uid ?? "");
+
+        if (res.input_errors_count && res.input_errors_count > 0) {
+          setNotice({
+            tone: "warn",
+            text: `${res.message}（检测到 ${res.input_errors_count} 项数量/格式异常，可在下一步修正）`,
+          });
+        }
+      } catch (err) {
+        if (reqSeq !== prescreenSeqRef.current) return;
+        setPrescreenError({
+          text: err instanceof Error ? `${file.name} 解析失败：${err.message}` : "粗筛解析失败",
+          canRetry: true,
+        });
+      } finally {
+        if (reqSeq === prescreenSeqRef.current) {
+          setPrescreenPending(null);
+        }
+      }
+    },
+    [bumpDraftVersion]
+  );
 
   const handleUploadPrescreenFile = useCallback(
     (file: File) => {
-      runPrescreenFile(file, 1);
+      void runPrescreenFile(file, 1);
     },
     [runPrescreenFile]
   );
@@ -465,170 +617,96 @@ export default function App() {
   const handleChangePdfPrescreenPage = useCallback(
     (page: number) => {
       if (lastPdfFile) {
-        runPrescreenFile(lastPdfFile, page);
+        void runPrescreenFile(lastPdfFile, page);
       }
     },
     [lastPdfFile, runPrescreenFile]
   );
 
-  const handleUpdateField = useCallback((uid: string, key: string, value: string) => {
-    setWorkflowStep(2);
-    setItems((prev) =>
-      prev.map((it) => {
-        if (it.uid !== uid) return it;
-        return {
-          ...it,
-          subcircuit: { ...it.subcircuit, [key]: value === "" ? null : value },
-          fieldMeta: {
-            ...it.fieldMeta,
-            [key]: {
-              source: value === "" ? "missing" : "manual",
-              confidence: value === "" ? "low" : "high",
-            },
-          },
-        };
-      })
-    );
+  const handleRetryPrescreen = useCallback(() => {
+    retryPrescreenRef.current?.();
   }, []);
 
-  const handleToggleItemChecked = useCallback((uid: string) => {
-    setWorkflowStep(2);
-    setItems((prev) =>
-      prev.map((it) => (it.uid === uid ? { ...it, selected: !it.selected } : it))
-    );
-  }, []);
-
-  const handleTogglePreferredPackage = useCallback((pkg: string) => {
-    setWorkflowStep(2);
-    const key = pkg.toUpperCase();
-    setPreferredPackages((prev) => {
-      const next = new Set(prev);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
-      return next;
-    });
-  }, []);
-
-  const activeItem = useMemo(
-    () => items.find((i) => i.uid === activeUid) ?? items[0] ?? null,
-    [items, activeUid]
-  );
-
-  const activeAuditEntry = useMemo(() => {
-    if (!auditResult || auditResult.items.length === 0) return null;
-    if (!activeItem) return auditResult.items[0];
-    return (
-      auditResult.items.find(
-        (e) =>
-          e.bom_item.designator === activeItem.designator &&
-          e.bom_item.mpn === activeItem.mpn
-      ) ??
-      auditResult.items.find((e) => e.bom_item.mpn === activeItem.mpn) ??
-      auditResult.items[0]
-    );
-  }, [auditResult, activeItem]);
-
-  const selectedCandidate = useMemo(() => {
-    if (!activeAuditEntry) return null;
-    if (selectedCandMpn) {
-      const found = activeAuditEntry.all_candidates.find(
-        (c) => c.cand_mpn === selectedCandMpn
-      );
-      if (found) return found;
-    }
-    return activeAuditEntry.best_candidate ?? activeAuditEntry.all_candidates[0] ?? null;
-  }, [activeAuditEntry, selectedCandMpn]);
-
-  const handleSelectItem = useCallback(
+  // ===== 草稿编辑动作（每次编辑均递增 draftVersion 并废止旧快照与在途审查） =====
+  const handleToggleItemChecked = useCallback(
     (uid: string) => {
-      startTransition(() => {
-        setActiveUid(uid);
-        const item = items.find((i) => i.uid === uid);
-        if (item && auditResult) {
-          const entry =
-            auditResult.items.find(
-              (e) => e.bom_item.designator === item.designator && e.bom_item.mpn === item.mpn
-            ) ?? auditResult.items.find((e) => e.bom_item.mpn === item.mpn);
-          const best = entry?.best_candidate ?? null;
-          setSelectedCandMpn(best?.cand_mpn ?? null);
-          setActiveRuleId(null);
-          setEvidenceFocus(buildDefaultEvidence(best));
-        }
-      });
+      bumpDraftVersion();
+      setItems((prev) =>
+        prev.map((it) => (it.uid === uid ? { ...it, selected: !it.selected } : it))
+      );
     },
-    [auditResult, items]
+    [bumpDraftVersion]
   );
 
-  const handleSelectCandidate = useCallback(
-    (candMpn: string) => {
-      startTransition(() => {
-        setSelectedCandMpn(candMpn);
-        setActiveRuleId(null);
-        const found = activeAuditEntry?.all_candidates.find((c) => c.cand_mpn === candMpn) ?? null;
-        setEvidenceFocus(buildDefaultEvidence(found));
-      });
+  const handleToggleAllChecked = useCallback(
+    (checked: boolean) => {
+      bumpDraftVersion();
+      setItems((prev) => prev.map((it) => ({ ...it, selected: checked })));
     },
-    [activeAuditEntry]
+    [bumpDraftVersion]
   );
 
-  const handleRunAudit = useCallback(() => {
-    const targets = entryMode === "single" ? items : items.filter((i) => i.selected);
-    executeAudit(
-      targets,
-      modTolerance,
-      packagePolicy,
-      preferredPackages,
-      filterMode,
-      sourceLabel,
-      activeItem?.mpn
-    );
-  }, [
-    activeItem?.mpn,
-    entryMode,
-    executeAudit,
-    filterMode,
-    items,
-    modTolerance,
-    packagePolicy,
-    preferredPackages,
-    sourceLabel,
-  ]);
-
-  const handleLocateEvidence = useCallback((ruleId: string | null, focus: PdfEvidenceFocus) => {
-    setActiveRuleId(ruleId);
-    setEvidenceFocus(focus);
-  }, []);
-
-  const handleEvidencePageChange = useCallback((page: number) => {
-    setEvidenceFocus((prev) => (prev ? { ...prev, page } : prev));
-  }, []);
-
-  const handleEvidenceSideSwitch = useCallback(
-    (side: "cand" | "orig") => {
-      if (!selectedCandidate) return;
-      setEvidenceFocus((prev) => ({
-        pdf: side === "orig" ? selectedCandidate.orig_pdf : selectedCandidate.cand_pdf,
-        page: prev?.page ?? 2,
-        keyword: prev?.keyword ?? "",
-        title: `${side === "orig" ? selectedCandidate.orig_mpn : selectedCandidate.cand_mpn} 手册原文`,
-        valueText: prev?.valueText ?? "",
-        snippet: prev?.snippet ?? "",
-        side,
-      }));
+  const handleUpdateField = useCallback(
+    (uid: string, key: string, value: string) => {
+      bumpDraftVersion();
+      setItems((prev) =>
+        prev.map((it) => {
+          if (it.uid !== uid) return it;
+          return {
+            ...it,
+            subcircuit: { ...it.subcircuit, [key]: value === "" ? null : value },
+            fieldMeta: {
+              ...it.fieldMeta,
+              [key]: {
+                source: value === "" ? "missing" : "manual",
+                confidence: value === "" ? "low" : "high",
+              },
+            },
+          };
+        })
+      );
     },
-    [selectedCandidate]
+    [bumpDraftVersion]
   );
 
-  const handleToggleBenchItem = useCallback((id: string) => {
-    setCheckedBenchIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  }, []);
+  const handleUpdateQuantity = useCallback(
+    (uid: string, rawText: string) => {
+      bumpDraftVersion();
+      const trimmed = rawText.trim();
+      const isPosInt = /^\+?0*[1-9]\d*$/.test(trimmed);
+      setItems((prev) =>
+        prev.map((it) => {
+          if (it.uid !== uid) return it;
+          const otherErrors = (it.input_errors ?? []).filter(
+            (err) => !err.includes("Quantity") && !err.includes("数量")
+          );
+          if (isPosInt) {
+            const parsed = Number(trimmed);
+            if (parsed >= 1 && parsed <= 1_000_000) {
+              return {
+                ...it,
+                quantity: parsed,
+                raw_quantity: String(parsed),
+                input_errors: otherErrors,
+              };
+            }
+          }
+          return {
+            ...it,
+            raw_quantity: rawText,
+            input_errors: [
+              ...otherErrors,
+              `数量 Quantity='${rawText}' 必须为正整数（禁止小数或非正数）`,
+            ],
+          };
+        })
+      );
+    },
+    [bumpDraftVersion]
+  );
 
   const handleFillTypicalConditions = useCallback(() => {
+    bumpDraftVersion();
     let filledCount = 0;
     setItems((prev) =>
       prev.map((it) => {
@@ -653,32 +731,433 @@ export default function App() {
     if (filledCount > 0) {
       setNotice({
         tone: "info",
-        text: `已按芯片品类自动补全 ${filledCount} 项典型工况假设值（请结合实际电路核对后执行预审）。`,
+        text: `已按芯片品类自动补全 ${filledCount} 项典型工况假设值，请核对后提交预审。`,
       });
     }
+  }, [bumpDraftVersion]);
+
+  const handlePackagePolicyChange = useCallback(
+    (p: PackagePolicy) => {
+      bumpDraftVersion();
+      setPackagePolicy(p);
+    },
+    [bumpDraftVersion]
+  );
+
+  const handleTogglePreferredPackage = useCallback(
+    (pkg: string) => {
+      bumpDraftVersion();
+      const key = pkg.toUpperCase();
+      setPreferredPackages((prev) => {
+        const next = new Set(prev);
+        if (next.has(key)) next.delete(key);
+        else next.add(key);
+        return next;
+      });
+    },
+    [bumpDraftVersion]
+  );
+
+  const handleFilterModeChange = useCallback(
+    (m: PackageFilterMode) => {
+      bumpDraftVersion();
+      setFilterMode(m);
+    },
+    [bumpDraftVersion]
+  );
+
+  const handleModToleranceChange = useCallback(
+    (t: ModTolerance) => {
+      bumpDraftVersion();
+      setModTolerance(t);
+    },
+    [bumpDraftVersion]
+  );
+
+  // ===== 阶段 2 提交确定性预审 =====
+  const handleRunAudit = useCallback(async () => {
+    if (prescreenBusy || singleSchemaBusy || auditBusy) return;
+    const targets = sourceKind === "single" ? items : items.filter((i) => i.selected);
+    if (targets.length === 0) return;
+
+    const reqSeq = ++auditSeqRef.current;
+    const submittedDraftVersion = draftVersionRef.current;
+    const submittedSource = sourceLabel || "未命名草稿";
+    const focusUid = activeUid;
+
+    setAuditBusy(true);
+    setAuditError(null);
+    setNotice(null);
+
+    try {
+      const res = await runConfirmedAudit({
+        items: targets.map((it) => ({
+          item_uid: it.uid,
+          designator: it.designator,
+          mpn: it.mpn,
+          lcsc_code: it.lcsc_code || "",
+          package: it.package,
+          quantity: it.quantity,
+          raw_quantity: it.raw_quantity ?? null,
+          input_errors: it.input_errors ?? [],
+          subcircuit: it.subcircuit,
+        })),
+        mod_tolerance: modTolerance,
+        package_preference: {
+          policy: packagePolicy,
+          preferred_packages: Array.from(preferredPackages),
+          filter_mode: filterMode,
+        },
+        source_name: submittedSource,
+      });
+
+      // 双重竞态校验：序号与草稿版本必须与当前完全一致，否则丢弃过期回包
+      if (
+        reqSeq !== auditSeqRef.current ||
+        submittedDraftVersion !== draftVersionRef.current
+      ) {
+        return;
+      }
+
+      // 结果、证据定位与交付页在同一次渲染提交，避免先切页再填内容。
+      setAuditSnapshot({ draftVersion: submittedDraftVersion, response: res });
+      const matchEntry =
+        res.items.find((e) => (e.item_uid || e.bom_item.item_uid) === focusUid) ??
+        res.items.find((e) => Boolean(e.best_candidate)) ??
+        res.items[0];
+      const nextUid = matchEntry
+        ? matchEntry.item_uid ||
+          matchEntry.bom_item.item_uid ||
+          `${matchEntry.bom_item.designator}-${matchEntry.bom_item.mpn}`
+        : "";
+      const best = matchEntry?.best_candidate ?? matchEntry?.all_candidates[0] ?? null;
+
+      setDeliveryActiveUid(nextUid);
+      setSelectedCandMpn(best?.cand_mpn ?? null);
+      setActiveRuleId(null);
+      setEvidenceFocus(buildDefaultEvidence(best));
+
+      if (res.input_errors_summary && res.input_errors_summary.length > 0) {
+        const detail = res.input_errors_summary
+          .map(
+            (item) =>
+              `第${item.row_number ?? "?"}行 ${item.designator}(${item.mpn}): ${item.errors.join("；")}`
+          )
+          .join(" | ");
+        setNotice({
+          tone: "warn",
+          text: `检测到 ${res.input_errors_summary.length} 项输入参数解析异常（已阻断自动采纳）：${detail}`,
+        });
+      }
+
+      if (stageRef.current === 2) navigateToStage(3);
+      fetchHealth().then(setHealth).catch(() => undefined);
+    } catch (err) {
+      if (reqSeq !== auditSeqRef.current) return;
+      setAuditError(err instanceof Error ? err.message : "确定性预审执行失败");
+    } finally {
+      if (reqSeq === auditSeqRef.current) {
+        setAuditBusy(false);
+      }
+    }
+  }, [
+    activeUid,
+    auditBusy,
+    filterMode,
+    items,
+    modTolerance,
+    navigateToStage,
+    packagePolicy,
+    preferredPackages,
+    prescreenBusy,
+    singleSchemaBusy,
+    sourceKind,
+    sourceLabel,
+  ]);
+
+  const handleDeepVerifyLive = useCallback(
+    async (entry: AuditEntry, cand: CandidateEvaluation) => {
+      if (deepVerifyBusy) return;
+      setDeepVerifyBusy(true);
+      setNotice({
+        tone: "info",
+        text: `正在从立创官方 CDN 拉取 ${cand.orig_mpn} 与 ${cand.cand_mpn} 规格书并执行多模态解析与 CA-ZDSA 重算...`,
+      });
+      try {
+        const entryUid =
+          entry.item_uid || entry.bom_item.item_uid || `${entry.bom_item.designator}-${entry.bom_item.mpn}`;
+        const matchedWorking = items.find((i) => i.uid === entryUid);
+        const subcircuit: Record<string, string | number | null> = matchedWorking?.subcircuit
+          ? { ...matchedWorking.subcircuit }
+          : {
+              design_vin_max: entry.bom_item.design_vin_max ?? null,
+              vout_target: entry.bom_item.vout_target ?? null,
+              iload_a: entry.bom_item.iload_a ?? null,
+              rtop_kohm: entry.bom_item.rtop_kohm ?? null,
+              rbot_kohm: entry.bom_item.rbot_kohm ?? null,
+              tamb_c: entry.bom_item.tamb_c ?? null,
+              en_net: entry.bom_item.en_net ?? null,
+              cout_type: entry.bom_item.cout_type ?? null,
+            };
+
+        const engineerKey =
+          typeof window !== "undefined"
+            ? window.localStorage.getItem("chipswap_engineer_key") || ""
+            : "";
+
+        const res = await deepVerifyLivePair(
+          {
+            orig_mpn: cand.orig_mpn,
+            orig_pdf_url: cand.orig_pdf_url || "",
+            orig_price_cny: cand.orig_price_cny,
+            orig_package: cand.orig_package,
+            orig_category: cand.category,
+            cand_mpn: cand.cand_mpn,
+            cand_pdf_url: cand.cand_pdf_url || "",
+            cand_price_cny: cand.cand_price_cny,
+            cand_package: cand.cand_package,
+            cand_category: cand.category,
+            subcircuit,
+            package_preference: {
+              policy: packagePolicy,
+              preferred_packages: Array.from(preferredPackages),
+              filter_mode: filterMode,
+            },
+            audit_id: auditSnapshot?.response.audit_id,
+            item_uid: entryUid,
+            auto_verify: Boolean(engineerKey),
+          },
+          engineerKey
+        );
+
+        const upgraded = res.evaluation;
+        setAuditSnapshot((prev) => {
+          if (!prev) return prev;
+          const nextItems = prev.response.items.map((it) => {
+            const itUid = it.item_uid || it.bom_item.item_uid || `${it.bom_item.designator}-${it.bom_item.mpn}`;
+            if (itUid !== entryUid) return it;
+            const nextCands = it.all_candidates.map((c) =>
+              c.cand_mpn === cand.cand_mpn ? upgraded : c
+            );
+            const nextBest =
+              it.best_candidate?.cand_mpn === cand.cand_mpn
+                ? upgraded
+                : it.best_candidate ?? upgraded;
+            return {
+              ...it,
+              all_candidates: nextCands,
+              best_candidate: nextBest,
+              best_status: nextBest ? nextBest.status : it.best_status,
+            };
+          });
+          return {
+            ...prev,
+            response: {
+              ...prev.response,
+              items: nextItems,
+            },
+          };
+        });
+
+        setSelectedCandMpn(upgraded.cand_mpn);
+        setActiveRuleId(null);
+        setEvidenceFocus(buildDefaultEvidence(upgraded));
+        void refreshMeta();
+        setNotice({
+          tone: "info",
+          text: `已完成 ${upgraded.orig_mpn} ↔ ${upgraded.cand_mpn} 官方 PDF 深度解析与 CA-ZDSA 重算（状态：${upgraded.status}，已载入原文页码高亮）。`,
+        });
+      } catch (err) {
+        setNotice({
+          tone: "warn",
+          text: err instanceof Error ? `官方 PDF 深度核验失败：${err.message}` : "官方 PDF 深度核验失败",
+        });
+      } finally {
+        setDeepVerifyBusy(false);
+      }
+    },
+    [auditSnapshot?.response.audit_id, deepVerifyBusy, filterMode, items, packagePolicy, preferredPackages, refreshMeta]
+  );
+
+  // ===== 阶段 3 交付查看交互 =====
+  const activeDeliveryEntry = useMemo(() => {
+    if (!hasValidSnapshot || !auditSnapshot) return null;
+    const list = auditSnapshot.response.items;
+    if (list.length === 0) return null;
+    return (
+      list.find(
+        (e) =>
+          (e.item_uid || e.bom_item.item_uid || `${e.bom_item.designator}-${e.bom_item.mpn}`) ===
+          deliveryActiveUid
+      ) ?? list[0]
+    );
+  }, [auditSnapshot, deliveryActiveUid, hasValidSnapshot]);
+
+  const selectedCandidate = useMemo(() => {
+    if (!activeDeliveryEntry) return null;
+    if (selectedCandMpn) {
+      const found = activeDeliveryEntry.all_candidates.find(
+        (c) => c.cand_mpn === selectedCandMpn
+      );
+      if (found) return found;
+    }
+    return activeDeliveryEntry.best_candidate ?? activeDeliveryEntry.all_candidates[0] ?? null;
+  }, [activeDeliveryEntry, selectedCandMpn]);
+
+  const handleSelectDeliveryEntry = useCallback(
+    (uid: string) => {
+      if (!auditSnapshot || uid === deliveryActiveUid) return;
+      const entry = auditSnapshot.response.items.find(
+        (e) =>
+          (e.item_uid || e.bom_item.item_uid || `${e.bom_item.designator}-${e.bom_item.mpn}`) === uid
+      );
+      if (!entry) return;
+      const best = entry.best_candidate ?? entry.all_candidates[0] ?? null;
+      setDeliveryActiveUid(uid);
+      setSelectedCandMpn(best?.cand_mpn ?? null);
+      setActiveRuleId(null);
+      setEvidenceFocus(buildDefaultEvidence(best));
+    },
+    [auditSnapshot, deliveryActiveUid]
+  );
+
+  const handleSelectCandidate = useCallback(
+    (candMpn: string) => {
+      if (candMpn === selectedCandidate?.cand_mpn) return;
+      const found = activeDeliveryEntry?.all_candidates.find((c) => c.cand_mpn === candMpn);
+      if (!found) return;
+      setSelectedCandMpn(candMpn);
+      setActiveRuleId(null);
+      setEvidenceFocus(buildDefaultEvidence(found));
+    },
+    [activeDeliveryEntry, selectedCandidate?.cand_mpn]
+  );
+
+  const handleLocateEvidence = useCallback((ruleId: string | null, focus: PdfEvidenceFocus) => {
+    setActiveRuleId(ruleId);
+    setEvidenceFocus(focus);
   }, []);
 
+  const handleEvidencePageChange = useCallback((page: number) => {
+    setEvidenceFocus((prev) =>
+      prev
+        ? {
+            ...prev,
+            page,
+            keyword: "",
+            title: `自由浏览 · 第 ${page} 页`,
+            valueText: "",
+            snippet: "",
+            paramKey: undefined,
+            pinNumber: undefined,
+          }
+        : prev
+    );
+  }, []);
+
+  const handleEvidenceSideSwitch = useCallback(
+    (side: "cand" | "orig") => {
+      if (!selectedCandidate) return;
+      setEvidenceFocus((prev) => {
+        const targetPdf = side === "orig" ? selectedCandidate.orig_pdf : selectedCandidate.cand_pdf;
+        const targetMpn = side === "orig" ? selectedCandidate.orig_mpn : selectedCandidate.cand_mpn;
+        if (prev?.paramKey) {
+          const pc = selectedCandidate.param_comparisons.find((p) => p.param_key === prev.paramKey);
+          if (pc) {
+            const sideData = side === "orig" ? pc.orig : pc.cand;
+            return {
+              pdf: sideData.pdf || targetPdf,
+              page: sideData.page || 2,
+              keyword: sideData.keyword || sideData.value,
+              title: `${targetMpn} · ${pc.param_key}`,
+              valueText: sideData.value,
+              snippet: sideData.snippet,
+              side,
+              paramKey: pc.param_key,
+            };
+          }
+        }
+        if (prev?.pinNumber) {
+          const pin = selectedCandidate.pin_comparisons.find(
+            (p) => p.pin_number === prev.pinNumber
+          );
+          if (pin) {
+            return {
+              pdf: targetPdf,
+              page: side === "orig" ? (pin.orig_page || 3) : (pin.cand_page || 3),
+              keyword: side === "orig" ? pin.orig_name : pin.cand_name,
+              title: `${targetMpn} · Pin ${pin.pin_number}`,
+              valueText:
+                side === "orig"
+                  ? `${pin.orig_name} (${pin.orig_role})`
+                  : `${pin.cand_name} (${pin.cand_role})`,
+              snippet: prev.snippet,
+              side,
+              pinNumber: pin.pin_number,
+            };
+          }
+        }
+        return {
+          pdf: targetPdf,
+          page: 2,
+          keyword: "",
+          title: `${targetMpn} 规格摘要`,
+          valueText:
+            side === "orig"
+              ? `${selectedCandidate.orig_package} · ¥${selectedCandidate.orig_price_cny.toFixed(2)}`
+              : `${selectedCandidate.cand_package} · ¥${selectedCandidate.cand_price_cny.toFixed(2)}`,
+          snippet: selectedCandidate.engineering_advice,
+          side,
+        };
+      });
+    },
+    [selectedCandidate]
+  );
+
+  const handleToggleBenchItem = useCallback((id: string) => {
+    setCheckedBenchIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+
+  // 从芯片库抽屉跳转单颗选型：关闭抽屉，回到阶段 1 并加载该器件 Schema
   const handleJumpToSingle = useCallback(
     (mpn: string) => {
-      setDrawer("none");
-      setEntryMode("single");
-      loadSingleMpnSchema(mpn);
+      closeDrawer();
+      navigateToStage(1);
+      void loadSingleMpnSchema(mpn);
     },
-    [loadSingleMpnSchema]
+    [closeDrawer, loadSingleMpnSchema, navigateToStage]
   );
+
+  // 阶段 1 点「确认器件，下一步」：确保 activeUid 指向已选器件
+  const handleProceedToConfirm = useCallback(() => {
+    if (!canEnterStep2) return;
+    if (!selectedItems.some((i) => i.uid === activeUid)) {
+      setActiveUid(selectedItems[0]?.uid ?? "");
+    }
+    navigateToStage(2);
+  }, [activeUid, canEnterStep2, navigateToStage, selectedItems]);
 
   return (
     <div>
       <TopBar
         health={health}
-        onOpenLibrary={() => setDrawer("library")}
-        onOpenIngest={() => setDrawer("ingest")}
+        onOpenLibrary={() => openDrawer("library")}
+        onOpenIngest={() => openDrawer("ingest")}
       />
 
       <main className="page-shell">
         <StepHeader
-          currentStep={prescreenBusy ? 1 : workflowStep}
-          auditId={auditResult?.audit_id ?? null}
+          currentStep={stage}
+          canEnterStep2={canEnterStep2}
+          canEnterStep3={canEnterStep3}
+          onNavigateStep={handleNavigateStep}
+          canExport={canExport}
+          auditId={hasValidSnapshot && auditSnapshot ? auditSnapshot.response.audit_id : null}
         />
 
         {notice ? (
@@ -690,76 +1169,101 @@ export default function App() {
           </div>
         ) : null}
 
-        <div className="workbench-grid">
-          <ConditionPanel
-            entryMode={entryMode}
-            onEntryModeChange={handleEntryModeChange}
-            importedComponents={importedComponents}
-            selectedSingleMpn={selectedSingleMpn}
-            onSelectSingleMpn={loadSingleMpnSchema}
-            items={items}
-            activeUid={activeItem?.uid ?? ""}
-            onSelectItem={handleSelectItem}
-            onToggleItemChecked={handleToggleItemChecked}
-            onLoadDemoPrescreen={handleLoadDemoPrescreen}
-            onUploadPrescreenFile={handleUploadPrescreenFile}
-            pdfPageInfo={pdfPageInfo}
-            onChangePdfPrescreenPage={handleChangePdfPrescreenPage}
-            prescreenBusy={prescreenBusy}
-            onUpdateField={handleUpdateField}
-            onFillTypicalConditions={handleFillTypicalConditions}
-            availablePackages={availablePackages}
-            packagePolicy={packagePolicy}
-            onPackagePolicyChange={(p) => {
-              setWorkflowStep(2);
-              setPackagePolicy(p);
-            }}
-            preferredPackages={preferredPackages}
-            onTogglePreferredPackage={handleTogglePreferredPackage}
-            filterMode={filterMode}
-            onFilterModeChange={(m) => {
-              setWorkflowStep(2);
-              setFilterMode(m);
-            }}
-            modTolerance={modTolerance}
-            onModToleranceChange={(t) => {
-              setWorkflowStep(2);
-              setModTolerance(t);
-            }}
-            onRunAudit={handleRunAudit}
-            auditBusy={auditBusy}
-          />
-
-          <AuditResultPanel
-            auditSummary={auditResult}
-            entry={activeAuditEntry}
-            selectedCandidate={selectedCandidate}
-            onSelectCandidate={handleSelectCandidate}
-            modTolerance={modTolerance}
-            activeRuleId={activeRuleId}
-            onLocateEvidence={handleLocateEvidence}
-            loading={auditBusy || prescreenBusy}
-          />
-
-          <EvidencePanel
-            candidate={selectedCandidate}
-            focus={evidenceFocus}
-            onChangePage={handleEvidencePageChange}
-            onSwitchSide={handleEvidenceSideSwitch}
-            checkedBenchIds={checkedBenchIds}
-            onToggleBenchItem={handleToggleBenchItem}
-          />
+        <div className="stage-viewport">
+          <div ref={stageFadeRef} className="stage-fade" aria-hidden="true" />
+          {stage === 1 ? (
+            <PrescreenStage
+              sourceKind={sourceKind}
+              sourceLabel={sourceLabel}
+              filteredPassiveCount={filteredPassiveCount}
+              importedComponents={importedComponents}
+              selectedSingleMpn={selectedSingleMpn}
+              onSelectSingleMpn={loadSingleMpnSchema}
+              onLoadDemoPrescreen={handleLoadDemoPrescreen}
+              onUploadPrescreenFile={handleUploadPrescreenFile}
+              pdfPageInfo={pdfPageInfo}
+              onChangePdfPrescreenPage={handleChangePdfPrescreenPage}
+              items={items}
+              onToggleItemChecked={handleToggleItemChecked}
+              onToggleAllChecked={handleToggleAllChecked}
+              prescreenPending={prescreenPending}
+              singleSchemaBusy={singleSchemaBusy}
+              stageError={prescreenError}
+              onRetryStageAction={handleRetryPrescreen}
+              onProceedToConfirm={handleProceedToConfirm}
+            />
+          ) : stage === 2 ? (
+            <ConfirmStage
+              sourceKind={sourceKind}
+              items={items}
+              activeUid={activeUid}
+              onSelectItem={setActiveUid}
+              onToggleItemChecked={handleToggleItemChecked}
+              onUpdateField={handleUpdateField}
+              onUpdateQuantity={handleUpdateQuantity}
+              onFillTypicalConditions={handleFillTypicalConditions}
+              availablePackages={availablePackages}
+              packagePolicy={packagePolicy}
+              onPackagePolicyChange={handlePackagePolicyChange}
+              preferredPackages={preferredPackages}
+              onTogglePreferredPackage={handleTogglePreferredPackage}
+              filterMode={filterMode}
+              onFilterModeChange={handleFilterModeChange}
+              modTolerance={modTolerance}
+              onModToleranceChange={handleModToleranceChange}
+              prescreenBusy={prescreenBusy}
+              singleSchemaBusy={singleSchemaBusy}
+              auditBusy={auditBusy}
+              auditError={auditError}
+              hasValidSnapshot={hasValidSnapshot}
+              onBackToPrescreen={() => navigateToStage(1)}
+              onReturnToDelivery={() => {
+                if (hasValidSnapshot) navigateToStage(3);
+              }}
+              onRunAudit={handleRunAudit}
+            />
+          ) : hasValidSnapshot && auditSnapshot ? (
+            <DeliveryStage
+              auditSummary={auditSnapshot.response}
+              sourceLabel={sourceLabel}
+              activeUid={
+                activeDeliveryEntry
+                  ? activeDeliveryEntry.item_uid ||
+                    activeDeliveryEntry.bom_item.item_uid ||
+                    `${activeDeliveryEntry.bom_item.designator}-${activeDeliveryEntry.bom_item.mpn}`
+                  : deliveryActiveUid
+              }
+              onSelectEntryUid={handleSelectDeliveryEntry}
+              activeEntry={activeDeliveryEntry}
+              selectedCandidate={selectedCandidate}
+              onSelectCandidate={handleSelectCandidate}
+              modTolerance={modTolerance}
+              activeRuleId={activeRuleId}
+              onLocateEvidence={handleLocateEvidence}
+              evidenceFocus={evidenceFocus}
+              onChangeEvidencePage={handleEvidencePageChange}
+              onSwitchEvidenceSide={handleEvidenceSideSwitch}
+              checkedBenchIds={checkedBenchIds}
+              onToggleBenchItem={handleToggleBenchItem}
+              onDeepVerifyLive={handleDeepVerifyLive}
+              deepVerifyBusy={deepVerifyBusy}
+              onBackToConfirm={() => navigateToStage(2)}
+            />
+          ) : null}
         </div>
       </main>
 
       {drawer !== "none" ? (
         <div
-          className="drawer-backdrop"
+          className={`drawer-backdrop${drawerClosing ? " is-closing" : ""}`}
           role="dialog"
           aria-modal="true"
-          onClick={() => setDrawer("none")}
+          onClick={closeDrawer}
         >
-          <div className="drawer-sheet" onClick={(e) => e.stopPropagation()}>
+          <div
+            className={`drawer-sheet${drawerClosing ? " is-closing" : ""}`}
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="drawer-header">
               <h2 className="panel-title">
                 {drawer === "library" ? "RDS 芯片知识库" : "多模态 PDF 解析入库"}
@@ -768,13 +1272,15 @@ export default function App() {
                 type="button"
                 className="btn"
                 aria-label="关闭抽屉"
-                onClick={() => setDrawer("none")}
+                onClick={closeDrawer}
               >
                 <XIcon size={13} /> 关闭
               </button>
             </div>
             <div className="drawer-body">
-              <Suspense fallback={<div className="skeleton-pulse" style={{ height: 280, borderRadius: 12 }} />}>
+              <Suspense
+                fallback={<div className="skeleton-pulse" style={{ height: 280, borderRadius: 12 }} />}
+              >
                 {drawer === "library" ? (
                   <ComponentLibraryTab
                     components={components}

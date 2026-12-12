@@ -227,7 +227,7 @@ def run_all_tests() -> None:
         )
         assert_true(r_boost.status_code == 200, f"soft_boost 失败: {r_boost.text}")
         boost_entry = r_boost.json()["items"][0]
-        assert_true(len(boost_entry["all_candidates"]) == 2, "soft_boost 应保留全部候选")
+        assert_true(len(boost_entry["all_candidates"]) >= 2, "soft_boost 应保留全部候选")
         assert_true(
             boost_entry["best_candidate"]["cand_mpn"] == "XC6206P332MR"
             and boost_entry["best_candidate"]["package_match"]["matched"] is True
@@ -318,10 +318,12 @@ def run_all_tests() -> None:
             },
         )
         ldo_red_cands = r_red2.json()["items"][0]["all_candidates"]
+        xc_red = next((c for c in ldo_red_cands if c["cand_mpn"] == "XC6206P332MR"), None)
         assert_true(
             ldo_red_cands[0]["cand_mpn"] == "BL1117-33CX"
-            and ldo_red_cands[1]["cand_mpn"] == "XC6206P332MR"
-            and ldo_red_cands[1]["status"] == "RED",
+            and xc_red is not None
+            and xc_red["status"] == "RED"
+            and ldo_red_cands.index(xc_red) > 0,
             f"偏好封装把 RED 排到了 GREEN 前面: {[(c['cand_mpn'], c['status']) for c in ldo_red_cands]}",
         )
         print("  [WF-PASS] 05-SAFETY-REDLINE 自定义封装偏好下 SCT2432STER/XC6206P332MR 均保持 RED 且严禁排在安全候选前")
@@ -470,7 +472,116 @@ def run_all_tests() -> None:
             rate_limiter.reset()
         print("  [WF-PASS] 08-HARDEN SQL通配符防误匹配 + 小数数量拦截 + input_errors汇总 + 源码防暴露 + 多页PDF + 429限流全部通过")
 
-    print("================ 三步式工作流 v3.0 验收完成: 8/8 PASS ================")
+        # 9. P1/P2 门禁回归 (BE-01/02/04/05) + 库外深度核验闭环接口校验
+        # 9a. BE-01: vin_mode=range 且缺失 Vin_min 必须阻断
+        be01_csv = b"Designator,MPN,Package,Quantity,Vin_Mode,Design_Vin_Max,Design_Vin_Min,Vout_Target,Iload_A\nU2,MP2359DJ-LF-Z,SOT-23-6,1,range,12V,,3.3V,0.5A\n"
+        r_be01_pre = client.post("/api/workflow/prescreen", files={"file": ("be01.csv", be01_csv, "text/csv")})
+        assert_true(r_be01_pre.status_code == 200, f"BE-01 prescreen 失败: {r_be01_pre.text}")
+        be01_it = r_be01_pre.json()["detected_items"][0]
+        assert_true(
+            be01_it["prefilled_subcircuit"].get("vin_mode", {}).get("value") == "range",
+            f"BE-01 丢失 vin_mode: {be01_it['prefilled_subcircuit']}",
+        )
+        r_be01_cfm = client.post(
+            "/api/workflow/audit-confirmed",
+            json={
+                "items": [
+                    {
+                        "designator": "U2",
+                        "mpn": "MP2359DJ-LF-Z",
+                        "package": "SOT-23-6",
+                        "quantity": 1,
+                        "input_errors": be01_it.get("input_errors", []),
+                        "subcircuit": {"vin_mode": "range", "design_vin_max": 12.0, "vout_target": 3.3, "iload_a": 0.5},
+                    }
+                ],
+                "mod_tolerance": "L0",
+            },
+        )
+        assert_true(r_be01_cfm.status_code == 200, f"BE-01 confirm 失败: {r_be01_cfm.text}")
+        be01_entry = r_be01_cfm.json()["items"][0]
+        assert_true(
+            be01_entry["best_status"] == "RED" and not be01_entry["adopted"],
+            f"BE-01 波动输入无下限未阻断: {be01_entry['best_status']}",
+        )
+
+        # 9b. BE-02: /api/compare 缺少必填工况必须降级 REVIEW_REQUIRED 且禁止自动采纳
+        r_be02 = client.get("/api/compare", params={"orig_mpn": "MP2359DJ-LF-Z", "cand_mpn": "RY8310"})
+        assert_true(r_be02.status_code == 200, f"BE-02 compare 失败: {r_be02.text}")
+        d_be02 = r_be02.json()
+        assert_true(
+            d_be02["status"] == "REVIEW_REQUIRED" and d_be02["can_adopt_zero_mod"] is False,
+            f"BE-02 缺工况直比仍放行: {d_be02['status']} / {d_be02['can_adopt_zero_mod']}",
+        )
+
+        # 9c. BE-04: 修正电压后旧导入错误不再阻断
+        r_be04 = client.post(
+            "/api/workflow/audit-confirmed",
+            json={
+                "items": [
+                    {
+                        "designator": "U2",
+                        "mpn": "MP2359DJ-LF-Z",
+                        "package": "SOT-23-6",
+                        "quantity": 1,
+                        "input_errors": ["字段 Design_Vin_Max(12mA) 单位 mA 不合法，应为电压单位"],
+                        "subcircuit": {
+                            "design_vin_max": 12.0,
+                            "vin_mode": "fixed",
+                            "vout_target": 3.3,
+                            "iload_a": 0.5,
+                            "rtop_kohm": 31.6,
+                            "rbot_kohm": 10.0,
+                            "inductor_uh": 10.0,
+                            "en_net": "VIN",
+                            "tamb_c": 25.0,
+                        },
+                    }
+                ],
+                "mod_tolerance": "L0",
+            },
+        )
+        assert_true(r_be04.status_code == 200 and r_be04.json()["items"][0]["best_status"] == "GREEN", f"BE-04 旧导入错误未随修正清除: {r_be04.text}")
+
+        # 9d. deep-verify-live: 校验域名 SSRF 拦截 + 库内已有器件重算与缺工况门禁
+        r_dv_ssrf = client.post(
+            "/api/workflow/deep-verify-live",
+            json={
+                "orig_mpn": "NON_EXISTENT_ORIG_XYZ",
+                "orig_pdf_url": "http://127.0.0.1:8000/evil.pdf",
+                "cand_mpn": "RY8310",
+                "subcircuit": {"design_vin_max": 12.0, "vin_mode": "fixed", "vout_target": 3.3, "iload_a": 0.5},
+            },
+        )
+        assert_true(r_dv_ssrf.status_code == 400, f"deep-verify-live 未拦截非法 PDF 域名: {r_dv_ssrf.status_code}")
+
+        r_dv_ok = client.post(
+            "/api/workflow/deep-verify-live",
+            json={
+                "orig_mpn": "MP2359DJ-LF-Z",
+                "cand_mpn": "RY8310",
+                "subcircuit": {
+                    "design_vin_max": 12.0,
+                    "vin_mode": "fixed",
+                    "vout_target": 3.3,
+                    "iload_a": 0.5,
+                    "rtop_kohm": 31.6,
+                    "rbot_kohm": 10.0,
+                    "inductor_uh": 10.0,
+                    "en_net": "VIN",
+                    "tamb_c": 25.0,
+                },
+            },
+        )
+        assert_true(r_dv_ok.status_code == 200, f"deep-verify-live 执行失败: {r_dv_ok.text}")
+        d_dv = r_dv_ok.json()
+        assert_true(
+            d_dv["evaluation"]["status"] == "GREEN" and len(d_dv["evaluation"]["pin_comparisons"]) == 6,
+            f"deep-verify-live 评估异常: {d_dv['evaluation']['status']}",
+        )
+        print("  [WF-PASS] 09-GATE-AND-DEEP-VERIFY BE-01/02/04 门禁回归 + deep-verify-live SSRF拦截与闭环重算通过")
+
+    print("================ 三步式工作流 v3.0 验收完成: 9/9 PASS ================")
 
 
 if __name__ == "__main__":

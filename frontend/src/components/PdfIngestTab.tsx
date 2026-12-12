@@ -11,7 +11,9 @@ export const PdfIngestTab = memo(function PdfIngestTab({ onIngestSuccess }: PdfI
   const [hintMpn, setHintMpn] = useState("");
   const [originType, setOriginType] = useState("domestic");
   const [unitPrice, setUnitPrice] = useState("");
-  const [engineerKey, setEngineerKey] = useState("chipswap-eng-local-dev");
+  const [engineerKey, setEngineerKey] = useState(() =>
+    typeof window !== "undefined" ? window.localStorage.getItem("chipswap_engineer_key") || "" : ""
+  );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<Record<string, unknown> | null>(null);
@@ -111,7 +113,14 @@ export const PdfIngestTab = memo(function PdfIngestTab({ onIngestSuccess }: PdfI
               type="password"
               className="field-input"
               value={engineerKey}
-              onChange={(e) => setEngineerKey(e.target.value)}
+              onChange={(e) => {
+                const v = e.target.value;
+                setEngineerKey(v);
+                if (typeof window !== "undefined") {
+                  if (v.trim()) window.localStorage.setItem("chipswap_engineer_key", v.trim());
+                  else window.localStorage.removeItem("chipswap_engineer_key");
+                }
+              }}
             />
           </div>
 

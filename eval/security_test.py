@@ -128,9 +128,21 @@ def run_security_tests() -> int:
         db.commit()
         db.close()
 
-        # 04 · 前端源码零 innerHTML 静态核查
-        app_js = (ROOT / "frontend" / "app.js").read_text(encoding="utf-8")
-        check("04-XSS 前端 app.js 彻底移除 innerHTML 拼接（全量使用 DOM API + textContent）", "innerHTML" not in app_js)
+        # 04 · React 前端源码零 innerHTML / dangerouslySetInnerHTML 及零硬编码默认口令静态核查
+        fe_src_files = list((ROOT / "frontend" / "src").rglob("*.ts")) + list((ROOT / "frontend" / "src").rglob("*.tsx"))
+        xss_hits: list[str] = []
+        secret_hits: list[str] = []
+        for fpath in fe_src_files:
+            txt = fpath.read_text(encoding="utf-8")
+            if "innerHTML" in txt or "dangerouslySetInnerHTML" in txt:
+                xss_hits.append(fpath.name)
+            if "chipswap-eng-local-dev" in txt:
+                secret_hits.append(fpath.name)
+        check(
+            "04-XSS 前端 src/ 彻底无 innerHTML/dangerouslySetInnerHTML 且无硬编码默认工程师口令",
+            len(fe_src_files) > 0 and not xss_hits and not secret_hits,
+            f"xss={xss_hits}, hardcoded_key={secret_hits}",
+        )
 
         # 05 · 上传体积上限 (413) 与 BOM 行数上限 (400)
         huge_bom = b"Designator,MPN,Quantity\n" + (b"U1,AMS1117-3.3,1\n" * 160000)  # > 2MB
