@@ -41,19 +41,18 @@ def _render_html_to_png(html: str, out_png: Path, width: int, height: int) -> No
 
 
 def _build_metrics_chart_html(data: dict) -> str:
-    g_h = data["groups"]["human_engineer_ref"]
     g_l = data["groups"]["llm_direct"]
     g_c = data["groups"]["chipswap_ai"]
 
     metrics = [
-        ("综合判定准确率", g_h["accuracy_pct"], g_l["accuracy_pct"], g_c["accuracy_pct"], True),
-        ("红灯烧板陷阱召回率", g_h["red_trap_recall_pct"], g_l["red_trap_recall_pct"], g_c["red_trap_recall_pct"], True),
-        ("原厂页码溯源覆盖率", g_h["provenance_coverage_pct"], g_l["provenance_coverage_pct"], g_c["provenance_coverage_pct"], True),
-        ("参数/引脚幻觉率 (越低越好)", g_h["hallucination_rate_pct"], g_l["hallucination_rate_pct"], g_c["hallucination_rate_pct"], False),
+        ("综合判定准确率（17 组用例）", g_l["accuracy_pct"], g_c["accuracy_pct"], True),
+        ("高风险替代陷阱召回率（6 组用例）", g_l["red_trap_recall_pct"], g_c["red_trap_recall_pct"], True),
+        ("原厂手册页码溯源覆盖率", g_l["provenance_coverage_pct"], g_c["provenance_coverage_pct"], True),
+        ("关键参数/引脚幻觉率（越低越好）", g_l["hallucination_rate_pct"], g_c["hallucination_rate_pct"], False),
     ]
 
     bars_html = ""
-    for title, v_h, v_l, v_c, higher_better in metrics:
+    for title, v_l, v_c, higher_better in metrics:
         tag = "越高越好" if higher_better else "越低越好"
         bars_html += f"""
         <div class="metric-group">
@@ -62,17 +61,12 @@ def _build_metrics_chart_html(data: dict) -> str:
             <span class="metric-tag">{tag}</span>
           </div>
           <div class="bar-row">
-            <span class="bar-label">人工查手册(参考)</span>
-            <div class="bar-track"><div class="bar-fill human" style="width:{max(v_h, 1.2)}%"></div></div>
-            <span class="bar-val">{v_h:.1f}%</span>
-          </div>
-          <div class="bar-row">
-            <span class="bar-label">通用大模型直问</span>
+            <span class="bar-label">通用大模型直接问答</span>
             <div class="bar-track"><div class="bar-fill llm" style="width:{max(v_l, 1.2)}%"></div></div>
             <span class="bar-val">{v_l:.1f}%</span>
           </div>
           <div class="bar-row">
-            <span class="bar-label strong">芯替智审 (本系统)</span>
+            <span class="bar-label strong">芯替智审（本系统）</span>
             <div class="bar-track"><div class="bar-fill chipswap" style="width:{max(v_c, 1.2)}%"></div></div>
             <span class="bar-val strong">{v_c:.1f}%</span>
           </div>
@@ -123,19 +117,18 @@ def _build_metrics_chart_html(data: dict) -> str:
   <div class="card">
     <div class="header">
       <div>
-        <h1>芯替智审（ChipSwap AI）三组对照核心量化评测</h1>
-        <div class="sub">测试集：{data["total_cases"]} 条真值用例（含 {data["red_trap_cases"]} 条致命烧板陷阱） · 华为云 MaaS 盲测模型：{data["maas_model"]}</div>
+        <h1>芯替智审（ChipSwap AI）双组实测核心量化对比</h1>
+        <div class="sub">测试集：{data["total_cases"]} 组人工标注真值用例（含 {data["red_trap_cases"]} 组高风险替代陷阱） · 对照模型：{data["maas_model"]}（无手册直接问答）</div>
       </div>
       <div class="legend">
-        <span class="lg"><i class="dot human"></i>人工查手册(参考)</span>
-        <span class="lg"><i class="dot llm"></i>通用大模型直问</span>
-        <span class="lg"><i class="dot chipswap"></i>芯替智审(本系统)</span>
+        <span class="lg"><i class="dot llm"></i>通用大模型直接问答</span>
+        <span class="lg"><i class="dot chipswap"></i>芯替智审（本系统）</span>
       </div>
     </div>
     <div class="grid">{bars_html}</div>
     <div class="footer">
-      <span>缓存命中平均延迟：{g_c["warm_avg_latency_ms"]} ms（vs 通用大模型 {g_l["avg_latency_ms"]} ms）</span>
-      <span>8 颗工业混合 BOM 降本率：{g_c["bom_cost_saving_pct"]}% · 真实原厂库平均 Token 节省：{g_c["pdf_avg_token_saving_pct"]}%</span>
+      <span>本系统规则引擎冷查 {g_c["cold_avg_latency_ms"]} ms / 缓存命中 {g_c["warm_avg_latency_ms"]} ms（参考：通用大模型直接推理 {g_l["avg_latency_ms"]/1000:.2f} s）</span>
+      <span>8 颗混合 BOM 报价测算降本 {g_c["bom_cost_saving_pct"]}% · 关键页定位解析页数平均减少 {g_c["pdf_avg_token_saving_pct"]}%</span>
     </div>
   </div>
 </body></html>"""
@@ -197,13 +190,13 @@ def _build_pdf_chart_html(data: dict) -> str:
   <div class="card">
     <div class="header">
       <div>
-        <h1>真实原厂多页芯片手册（{len(items)} 份 VERIFIED）关键页定位 Token 节省实测</h1>
-        <div class="sub">版面感知 + 关键词评分仅送入极限参数 / 电气特性 / 引脚定义 / 热阻 4~5 个关键页，全量通过四道防错门禁入库</div>
+        <h1>原厂多页芯片数据手册（{len(items)} 份）关键页定位解析页数减少实测</h1>
+        <div class="sub">版面评分仅定位极限参数 / 电气特性 / 引脚定义 / 热阻 2～5 个关键页送入解析，均通过四级入库校验</div>
       </div>
       <div class="kpi">
-        <div class="kpi-box"><div class="kpi-num">{len(items)} 份</div><div class="kpi-lbl">真实原厂 VERIFIED</div></div>
+        <div class="kpi-box"><div class="kpi-num">{len(items)} 份</div><div class="kpi-lbl">原厂手册已核验</div></div>
         <div class="kpi-box"><div class="kpi-num">{avg_pg} 页</div><div class="kpi-lbl">平均手册页数</div></div>
-        <div class="kpi-box"><div class="kpi-num">{avg_tok}%</div><div class="kpi-lbl">平均 Token 节省</div></div>
+        <div class="kpi-box"><div class="kpi-num">{avg_tok}%</div><div class="kpi-lbl">解析页数减少</div></div>
       </div>
     </div>
     <div class="list">{rows}</div>

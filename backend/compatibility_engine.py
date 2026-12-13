@@ -674,7 +674,7 @@ def evaluate_pair(
                 if eff_vin is not None and math.isfinite(eff_vin):
                     if cv < eff_vin:
                         p_status = "RED"
-                        note = f"致命风险：候选上限 {cv}V 低于电路工作电压 {eff_vin}V，必超限烧毁！"
+                        note = f"高风险告警：候选上限 {cv}V 低于电路工作电压 {eff_vin}V，存在耐压超限及电路失效风险"
                         escalate("RED")
                         issues.append(note)
                     elif cv < ov and cv < eff_vin * margin_mult:

@@ -548,22 +548,40 @@ def render_page_with_highlight(pdf_filename: str, page_number: int, keyword: str
         page = doc[pg_idx]
 
         if keyword.strip():
-            candidates = [keyword.strip()]
-            no_space = keyword.strip().replace(" ", "")
-            if no_space != keyword.strip():
-                candidates.append(no_space)
+            # 支持单个词组或 "||" 分隔的多词组高亮，同时过滤页眉/页脚区域（避免误标日期、文档编号、页码）
+            header_y = page.rect.height * 0.10
+            footer_y = page.rect.height * 0.92
+            raw_terms = [t.strip() for t in keyword.split("||") if t.strip()]
             matched_rects: list[fitz.Rect] = []
-            for kw in candidates:
-                rects = page.search_for(kw)
-                if rects:
-                    matched_rects = rects
-                    break
+            for term in raw_terms:
+                candidates = [term]
+                no_space = term.replace(" ", "")
+                if no_space != term:
+                    candidates.append(no_space)
+                term_rects: list[fitz.Rect] = []
+                for kw in candidates:
+                    rects = [
+                        r for r in page.search_for(kw)
+                        if r.y0 >= header_y and r.y1 <= footer_y
+                    ]
+                    if rects:
+                        term_rects = rects
+                        break
+                matched_rects.extend(term_rects)
+
             for rect in matched_rects:
-                expanded = fitz.Rect(max(28, rect.x0 - 6), rect.y0 - 3, min(page.rect.width - 28, rect.x1 + 140), rect.y1 + 3)
+                # 贴合参数单元格/整行，避免向右无限制溢出表格外框
+                pad_right = 8 if (rect.x1 - rect.x0) > 80 else 28
+                expanded = fitz.Rect(
+                    max(28, rect.x0 - 4),
+                    rect.y0 - 2.5,
+                    min(page.rect.width - 36, rect.x1 + pad_right),
+                    rect.y1 + 2.5,
+                )
                 annot = page.add_rect_annot(expanded)
                 annot.set_colors(stroke=(0.92, 0.35, 0.05), fill=(1.0, 0.92, 0.23))
-                annot.set_opacity(0.42)
-                annot.set_border(width=1.6)
+                annot.set_opacity(0.38)
+                annot.set_border(width=1.4)
                 annot.update()
 
         # 按最大像素上限自适应缩放，防止超大尺寸 PDF 导致渲染内存暴涨 DoS

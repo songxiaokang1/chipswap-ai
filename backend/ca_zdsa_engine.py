@@ -178,7 +178,7 @@ def run_ca_zdsa_verification(
 
     if vin_bus is not None:
         if cand_vin_abs is not None and vin_bus >= cand_vin_abs:
-            msg = f"母线最高电压 {vin_bus}V 达到或超过候选绝对最大极限耐压 {cand_vin_abs}V，必击穿烧毁"
+            msg = f"母线最高电压 {vin_bus}V 达到或超过候选绝对最大极限耐压 {cand_vin_abs}V，存在高压击穿及器件损坏风险"
             hard_red_reasons.append(msg)
             add_check("R_SOA_VIN", "候选输入耐压独立包络", f"Vin_max({vin_bus}V) < Vin_abs({cand_vin_abs}V)", f"{vin_bus}V ≥ {cand_vin_abs}V (击穿!)", "RED", msg)
         elif cand_vin_max is not None and vin_bus > cand_vin_max:
@@ -238,7 +238,7 @@ def run_ca_zdsa_verification(
     cand_imax = s_num(cand_specs, "iout_max")
     if iload is not None and cand_imax is not None:
         if iload > cand_imax:
-            msg = f"持续负载电流 {iload}A 超过候选芯片额定最大输出电流 {cand_imax}A，必触发过流限流或烧毁"
+            msg = f"持续负载电流 {iload}A 超过候选芯片额定最大输出电流 {cand_imax}A，存在过流限流或器件损坏风险"
             hard_red_reasons.append(msg)
             add_check("R_SOA_ILOAD", "持续负载带载能力", f"Iload({iload}A) ≤ Iout_max({cand_imax}A)", f"{iload}A > {cand_imax}A (过载!)", "RED", msg)
         elif iload > cand_imax * 0.85:
@@ -452,7 +452,7 @@ def run_ca_zdsa_verification(
             thermal_margin_score = max(0.0, min(1.0, (tj_max - tj_est) / max(tj_max - tamb, 1.0)))
 
             if tj_est > tj_max:
-                msg = f"工况功耗 {pd_watt:.2f}W × 热阻 {r_theta}°C/W 致预估结温达 {tj_est}°C > 极限结温 {tj_max}°C，必过温关断或烧毁"
+                msg = f"工况功耗 {pd_watt:.2f}W × 热阻 {r_theta}°C/W 致预估结温达 {tj_est}°C > 极限结温 {tj_max}°C，存在结温超限及器件损坏风险"
                 hard_red_reasons.append(msg)
                 add_check("R_THERMAL_SOA", "热力学结温安全边界", f"Tj = {tamb}°C + {pd_watt:.2f}W×{r_theta}°C/W", f"Tj={tj_est}°C > {tj_max}°C (过温阻断!)", "RED", msg)
             elif tj_est > derated_limit:

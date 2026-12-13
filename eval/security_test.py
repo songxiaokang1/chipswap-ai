@@ -191,12 +191,11 @@ def run_security_tests() -> int:
             f"starlette={st_ver}",
         )
 
-        # 06 · 两个仓库 .gitignore 均已排除 .auto-deploy/ 与私钥
-        g_ops = (ROOT.parent / "demo-opsboard" / ".gitignore").read_text(encoding="utf-8")
+        # 06 · 仓库 .gitignore 已排除 .env、.auto-deploy/、*.tfstate 与私钥
         g_chip = (ROOT / ".gitignore").read_text(encoding="utf-8")
         check(
-            "06-SECRETS demo-opsboard 与 chipswap-ai 的 .gitignore 均已排除 .auto-deploy/、*.tfstate 与私钥",
-            ".auto-deploy/" in g_ops and "*.pem" in g_ops and ".auto-deploy/" in g_chip and ".env" in g_chip,
+            "06-SECRETS chipswap-ai 的 .gitignore 已排除 .env、.auto-deploy/、*.tfstate 与私钥",
+            ".auto-deploy/" in g_chip and "*.pem" in g_chip and "*.tfstate" in g_chip and ".env" in g_chip,
         )
 
     print(f"================ 安全专项验收完成: {passed}/{total} PASS ================")
