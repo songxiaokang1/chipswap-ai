@@ -112,14 +112,25 @@ def run_ca_zdsa_verification(
         add_check("R_INPUT_VALID", "工况输入合法性校验", "Finite & Positive Domain Check", "输入非法 (阻断)", "RED", err_msg)
 
     same_pkg = orig_pkg.strip().upper() == cand_pkg.strip().upper()
-    if not same_pkg or not pin_to_pin:
+    if not same_pkg:
         bump_mod(2)
-        unpatched_warnings.append("跨封装或非全引脚同构，需人工重绘封装与复核网络")
+        unpatched_warnings.append(f"跨封装替代（{orig_pkg} → {cand_pkg}），需人工重绘封装与复核网络")
         eco_patches.append(
             {
                 "type": "PCB封装/连线变更 (L2需人工复核)",
                 "target": subcircuit.get("designator", "U?"),
-                "action": f"原理图符号与 PCB 封装须由 {orig_pkg} 更改为 {cand_pkg} 并重新核对引脚网络连线",
+                "action": f"原理图符号与 PCB 封装须由 {orig_pkg} 更改为 {cand_pkg}，并重新核对引脚网络连线",
+                "verified": False,
+            }
+        )
+    elif not pin_to_pin and not partial_pinout:
+        bump_mod(2)
+        unpatched_warnings.append(f"同封装（{orig_pkg}）但存在引脚功能冲突或单侧缺漏，禁止原位直贴，需人工复核连线")
+        eco_patches.append(
+            {
+                "type": "同封装引脚连线变更 (L2需人工复核)",
+                "target": subcircuit.get("designator", "U?"),
+                "action": f"封装保持 {orig_pkg} 不变，但存在引脚定义冲突或单侧缺漏，须按原厂手册核对并调整引脚网络连线",
                 "verified": False,
             }
         )
@@ -127,13 +138,22 @@ def run_ca_zdsa_verification(
     if partial_pinout:
         bump_mod(2)
         unpatched_warnings.append("多引脚器件仅核验关键电源/调试子集引脚，需人工复核其余业务引脚与固件配置")
+        if same_pkg:
+            eco_patches.append(
+                {
+                    "type": "多引脚外设与固件复核 (L2工程复核)",
+                    "target": subcircuit.get("designator", "U?"),
+                    "action": f"封装保持 {orig_pkg} 不变，已核验关键电源/调试引脚均匹配；须人工复核其余业务引脚复用功能与固件配置",
+                    "verified": False,
+                }
+            )
         add_check(
             "R_PINOUT_COVERAGE",
             "全引脚与外设覆盖度",
             "Pinout_Coverage == 100%",
             "子集引脚核验 (需工程复核)",
             "YELLOW",
-            "多引脚复杂器件（MCU/桥接芯片）仅完成电源与核心引脚比对，禁止无条件自动直替。",
+            "多引脚复杂器件（MCU/桥接芯片）仅完成电源与核心引脚比对，需人工复核其余外设引脚与固件配置。",
         )
 
     raw_vin_max = subcircuit.get("design_vin_max")

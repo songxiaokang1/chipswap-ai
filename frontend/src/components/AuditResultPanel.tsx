@@ -62,12 +62,12 @@ function statusDotClass(status: string): string {
   return "dot-amber";
 }
 
-function statusLabel(status: string, modCode: string): string {
+function statusLabel(status: string, modCode: string, samePkg = false): string {
   if (status === "GREEN") return "L0 · 零改直替";
   if (status === "RED") return "RED · 硬阻断";
   if (status === "REVIEW_REQUIRED") return "待人工复核";
   if (modCode.startsWith("L1")) return "L1 · 需改阻容";
-  if (modCode.startsWith("L2")) return "L2 · 需改封装";
+  if (modCode.startsWith("L2")) return samePkg ? "L2 · 需工程复核" : "L2 · 需改封装";
   return `${modCode} · 需复核`;
 }
 
@@ -273,7 +273,11 @@ export const AuditResultPanel = memo(function AuditResultPanel({
                     <span className="cand-name">{c.cand_mpn}</span>
                     <span className={`micro-badge ${badgeTone}`}>
                       <span className={`dot ${statusDotClass(c.status)}`} />
-                      {statusLabel(c.status, c.mod_code)}
+                      {statusLabel(
+                        c.status,
+                        c.mod_code,
+                        (c.orig_package || "").trim().toUpperCase() === (c.cand_package || "").trim().toUpperCase(),
+                      )}
                     </span>
                   </div>
 
