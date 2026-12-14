@@ -21,16 +21,20 @@ from sqlalchemy.orm import Session
 from backend.ca_zdsa_engine import RULE_ENGINE_VERSION
 from backend.cache import cache
 from backend.compatibility_engine import (
+    apply_condition_gate_to_eval,
     audit_bom,
     evaluate_pair,
     get_missing_required_conditions,
+    normalize_and_validate_subcircuit,
     parse_bom_bytes,
     parse_quantity,
     parse_unit_float,
+    recompute_audit_summary,
+    subcircuits_match,
 )
 from backend.component_validator import validate_component_record
 from backend.config import BASE_DIR, DATASHEET_DIR, settings
-from backend.database import BomAudit, Component, SessionLocal, get_db, init_db
+from backend.database import BomAudit, Component, ComponentPinout, ComponentSpec, SessionLocal, get_db, init_db
 from backend.live_catalog import download_lcsc_datasheet_bytes, lookup_live_component
 from backend.pdf_pipeline import ingest_datasheet_pdf, render_page_with_highlight
 from backend.security import (
@@ -43,6 +47,13 @@ from backend.security import (
     sanitize_excel_text,
 )
 from backend.seed_data import DEMO_BOM_CSV, seed_database
+from backend.taxonomy import (
+    CATEGORY_CATALOG,
+    get_category_label,
+    normalize_component_category,
+    normalize_existing_components,
+    normalize_pin_role,
+)
 from backend.workflow_engine import (
     evaluate_package_match,
     get_condition_schema_payload,
@@ -54,6 +65,7 @@ from backend.workflow_engine import (
 
 FRONTEND_DIR = BASE_DIR / "frontend"
 HEAVY_TASK_SEMAPHORE = asyncio.Semaphore(settings.MAX_HEAVY_CONCURRENCY)
+AUDIT_PERSIST_LOCK = asyncio.Lock()
 
 
 @asynccontextmanager
@@ -63,6 +75,7 @@ async def lifespan(_app: FastAPI):
     db = SessionLocal()
     try:
         seed_database(db)
+        normalize_existing_components(db)
     finally:
         db.close()
     yield
@@ -116,6 +129,221 @@ def health_check(db: Session = Depends(get_db)):
     }
 
 
+@app.get("/api/components/categories")
+def list_component_categories(db: Session = Depends(get_db)):
+    """返回标准芯片分类目录与各分类下已入库的国产/原厂器件统计"""
+    comps = db.query(Component).all()
+    counts: dict[str, dict[str, int]] = {}
+    for c in comps:
+        cat = c.category or "General-IC"
+        bucket = counts.setdefault(cat, {"domestic": 0, "imported": 0, "total": 0})
+        bucket["total"] += 1
+        if c.origin_type == "domestic":
+            bucket["domestic"] += 1
+        else:
+            bucket["imported"] += 1
+
+    catalog_keys = {item["key"] for item in CATEGORY_CATALOG}
+    result = [
+        {
+            "key": item["key"],
+            "label": item["label"],
+            "group": item["group"],
+            "domestic_count": counts.get(item["key"], {}).get("domestic", 0),
+            "imported_count": counts.get(item["key"], {}).get("imported", 0),
+            "total_count": counts.get(item["key"], {}).get("total", 0),
+        }
+        for item in CATEGORY_CATALOG
+    ]
+    for extra_cat, bucket in sorted(counts.items()):
+        if extra_cat not in catalog_keys:
+            result.append(
+                {
+                    "key": extra_cat,
+                    "label": get_category_label(extra_cat),
+                    "group": "其他",
+                    "domestic_count": bucket["domestic"],
+                    "imported_count": bucket["imported"],
+                    "total_count": bucket["total"],
+                }
+            )
+    return result
+
+
+class ComponentSpecIn(BaseModel):
+    param_key: str = Field(..., min_length=1, max_length=64)
+    param_label: Optional[str] = Field(default="", max_length=128)
+    rating_type: Literal["RECOMMENDED", "ABS_MAX", "TYPICAL"] = "RECOMMENDED"
+    value_num: Optional[float] = None
+    value_text: str = Field(..., min_length=1, max_length=128)
+    unit: str = Field(default="", max_length=32)
+    test_condition: str = Field(default="", max_length=256)
+    page_number: int = Field(default=1, ge=1, le=500)
+    evidence_snippet: str = Field(default="", max_length=1000)
+    highlight_keyword: str = Field(default="", max_length=128)
+
+
+class ComponentPinoutIn(BaseModel):
+    pin_number: int = Field(..., ge=1, le=512)
+    pin_name: str = Field(..., min_length=1, max_length=64)
+    pin_function: str = Field(default="", max_length=256)
+    canonical_role: Optional[str] = Field(default="", max_length=64)
+    page_number: int = Field(default=1, ge=1, le=500)
+
+
+class DomesticComponentUpsertRequest(BaseModel):
+    mpn: str = Field(..., min_length=1, max_length=128)
+    manufacturer: str = Field(..., min_length=1, max_length=128)
+    category: str = Field(..., min_length=1, max_length=64)
+    package: str = Field(..., min_length=1, max_length=64)
+    pin_count: Optional[int] = Field(default=None, ge=1, le=512)
+    unit_price_cny: float = Field(default=1.0, ge=0.0, le=100000.0)
+    lifecycle: str = Field(default="Active", max_length=32)
+    description: str = Field(default="", max_length=512)
+    datasheet_file: str = Field(default="", max_length=256)
+    partial_pinout: bool = False
+    specs: list[ComponentSpecIn] = Field(default_factory=list, max_length=64)
+    pinouts: list[ComponentPinoutIn] = Field(default_factory=list, max_length=256)
+    auto_verify: bool = False
+    overwrite: bool = False
+
+
+@app.post("/api/components/domestic")
+def upsert_domestic_component(
+    payload: DomesticComponentUpsertRequest,
+    actor: Actor = Depends(require_engineer),
+    db: Session = Depends(get_db),
+):
+    """随时入库新国产替代器件（自动分类规范化 + 全链路引脚角色统一 + 防覆盖保护）"""
+    mpn_clean = payload.mpn.strip()
+    existing = db.query(Component).filter(func.lower(Component.mpn) == mpn_clean.lower()).first()
+    if existing and existing.verification_status == "VERIFIED" and not payload.overwrite:
+        raise HTTPException(
+            status_code=409,
+            detail=f"器件 {existing.mpn} 已是 VERIFIED 生效记录，如需覆盖更新请显式传入 overwrite=true",
+        )
+
+    pin_dicts = [
+        {
+            "pin_number": p.pin_number,
+            "pin_name": p.pin_name.strip(),
+            "pin_function": p.pin_function.strip(),
+            "canonical_role": normalize_pin_role(p.canonical_role, p.pin_name),
+            "page_number": p.page_number,
+        }
+        for p in payload.pinouts
+    ]
+    norm_category = normalize_component_category(
+        mpn=mpn_clean,
+        category_hint=payload.category,
+        description=payload.description,
+        pinouts=pin_dicts,
+    )
+    resolved_pin_count = payload.pin_count or (max((p["pin_number"] for p in pin_dicts), default=0) or len(pin_dicts))
+
+    # 自动核验仅在同时具备有效电气参数与引脚表且无重复引脚时放行
+    pin_nums = [p["pin_number"] for p in pin_dicts]
+    if len(pin_nums) != len(set(pin_nums)):
+        raise HTTPException(status_code=400, detail="引脚编号存在重复，请核对引脚表后再入库")
+
+    can_verify = bool(payload.auto_verify and len(payload.specs) > 0 and len(pin_dicts) > 0)
+    vstatus = "VERIFIED" if can_verify else "EXTRACTED_UNVERIFIED"
+    notes = (
+        "工程师通过结构化国产器件接口录入并核验"
+        if can_verify
+        else "已录入基础规格，待补齐完整规格/引脚或工程师核验后参与自动采纳"
+    )
+
+    if existing:
+        comp = existing
+        comp.manufacturer = payload.manufacturer.strip()
+        comp.origin_type = "domestic"
+        comp.category = norm_category
+        comp.package = payload.package.strip()
+        comp.pin_count = resolved_pin_count
+        comp.unit_price_cny = float(payload.unit_price_cny)
+        comp.lifecycle = payload.lifecycle.strip() or "Active"
+        comp.description = payload.description.strip()
+        if payload.datasheet_file.strip():
+            comp.datasheet_file = payload.datasheet_file.strip()
+        comp.partial_pinout = bool(payload.partial_pinout)
+        comp.verification_status = vstatus
+        comp.integrity_notes = notes
+        if can_verify:
+            comp.verified_by = actor.actor_id or "engineer_manual"
+            comp.verified_at = datetime.utcnow()
+        db.query(ComponentSpec).filter(ComponentSpec.component_id == comp.id).delete(synchronize_session="fetch")
+        db.query(ComponentPinout).filter(ComponentPinout.component_id == comp.id).delete(synchronize_session="fetch")
+    else:
+        comp = Component(
+            mpn=mpn_clean,
+            manufacturer=payload.manufacturer.strip(),
+            origin_type="domestic",
+            category=norm_category,
+            package=payload.package.strip(),
+            pin_count=resolved_pin_count,
+            unit_price_cny=float(payload.unit_price_cny),
+            lifecycle=payload.lifecycle.strip() or "Active",
+            description=payload.description.strip(),
+            datasheet_file=payload.datasheet_file.strip(),
+            datasheet_pages=3,
+            partial_pinout=bool(payload.partial_pinout),
+            verification_status=vstatus,
+            integrity_notes=notes,
+            verified_by=(actor.actor_id or "engineer_manual") if can_verify else "",
+            verified_at=datetime.utcnow() if can_verify else None,
+        )
+        db.add(comp)
+        db.flush()
+
+    for sp in payload.specs:
+        db.add(
+            ComponentSpec(
+                component_id=comp.id,
+                param_key=sp.param_key.strip(),
+                param_label=(sp.param_label or sp.param_key).strip(),
+                rating_type=sp.rating_type,
+                value_num=sp.value_num,
+                value_text=sp.value_text.strip(),
+                unit=sp.unit.strip(),
+                test_condition=sp.test_condition.strip(),
+                page_number=sp.page_number,
+                evidence_snippet=sp.evidence_snippet.strip() or f"{mpn_clean} {sp.param_key}={sp.value_text}",
+                highlight_keyword=sp.highlight_keyword.strip() or sp.value_text.strip(),
+            )
+        )
+
+    for pin in pin_dicts:
+        db.add(
+            ComponentPinout(
+                component_id=comp.id,
+                pin_number=pin["pin_number"],
+                pin_name=pin["pin_name"],
+                pin_function=pin["pin_function"],
+                canonical_role=pin["canonical_role"],
+                page_number=pin["page_number"],
+            )
+        )
+
+    db.commit()
+    db.refresh(comp)
+    return {
+        "id": comp.id,
+        "mpn": comp.mpn,
+        "manufacturer": comp.manufacturer,
+        "origin_type": comp.origin_type,
+        "category": comp.category,
+        "category_label": get_category_label(comp.category),
+        "package": comp.package,
+        "pin_count": comp.pin_count,
+        "unit_price_cny": comp.unit_price_cny,
+        "verification_status": comp.verification_status,
+        "specs_count": len(payload.specs),
+        "pinouts_count": len(pin_dicts),
+        "normalized_pinouts": pin_dicts,
+    }
+
+
 @app.get("/api/components")
 def list_components(
     category: Optional[str] = None,
@@ -135,6 +363,7 @@ def list_components(
             "manufacturer": c.manufacturer,
             "origin_type": c.origin_type,
             "category": c.category,
+            "category_label": get_category_label(c.category),
             "package": c.package,
             "pin_count": c.pin_count,
             "unit_price_cny": c.unit_price_cny,
@@ -222,18 +451,18 @@ def confirm_component_verified(
 def compare_two_components(
     orig_mpn: str = Query(...),
     cand_mpn: str = Query(...),
-    design_vin_max: Optional[float] = Query(None),
-    design_vin_min: Optional[float] = Query(None),
+    design_vin_max: Optional[str] = Query(None),
+    design_vin_min: Optional[str] = Query(None),
     vin_mode: Optional[str] = Query(None),
-    vout_target: Optional[float] = Query(None),
-    iload_a: Optional[float] = Query(None),
-    rtop_kohm: Optional[float] = Query(None),
-    rbot_kohm: Optional[float] = Query(None),
-    inductor_uh: Optional[float] = Query(None),
+    vout_target: Optional[str] = Query(None),
+    iload_a: Optional[str] = Query(None),
+    rtop_kohm: Optional[str] = Query(None),
+    rbot_kohm: Optional[str] = Query(None),
+    inductor_uh: Optional[str] = Query(None),
     cout_type: Optional[str] = Query(None),
     en_net: Optional[str] = Query(None),
-    mcu_io_v: Optional[float] = Query(None),
-    tamb_c: Optional[float] = Query(None),
+    mcu_io_v: Optional[str] = Query(None),
+    tamb_c: Optional[str] = Query(None),
     db: Session = Depends(get_db),
 ):
     orig = db.query(Component).filter(func.lower(Component.mpn) == orig_mpn.strip().lower()).first()
@@ -241,7 +470,7 @@ def compare_two_components(
     if not orig or not cand:
         raise HTTPException(status_code=404, detail="原厂或国产芯片型号未在 RDS 芯片库中找到")
 
-    sub: dict[str, Any] = {}
+    raw_sub: dict[str, Any] = {}
     for k, v in (
         ("design_vin_max", design_vin_max),
         ("design_vin_min", design_vin_min),
@@ -257,25 +486,15 @@ def compare_two_components(
         ("tamb_c", tamb_c),
     ):
         if v is not None:
-            sub[k] = v
+            raw_sub[k] = v
 
-    res = dict(evaluate_pair(orig, cand, design_vin_max=design_vin_max, subcircuit=sub))
-    # BE-02：与 BOM 流程共用同一必填工况门禁，缺少必填工况时保留参数差异但降级待复核且严禁自动采纳
-    missing_req = get_missing_required_conditions(orig.category, sub)
-    if missing_req:
-        miss_msg = f"缺少必填工况字段: {', '.join(missing_req)}（禁止自动采纳，请补全后复审）"
-        res["missing_required_fields"] = missing_req
-        res["can_adopt_zero_mod"] = False
-        res["can_adopt_max_saving"] = False
-        if res.get("status") != "RED":
-            res["status"] = "REVIEW_REQUIRED"
-        issues = list(res.get("issues") or [])
-        if miss_msg not in issues:
-            issues.insert(0, miss_msg)
-        res["issues"] = issues
-        if res.get("status") == "REVIEW_REQUIRED":
-            res["engineering_advice"] = "【待工程复核 · 禁止自动采纳】" + "；".join(issues) + "。"
-    return res
+    # P1-02：与确认审查、深度核验复用同一套工况解析、枚举归一化及条件必填校验
+    sub, cond_errors, missing_req = normalize_and_validate_subcircuit(raw_sub, category=orig.category)
+    if cond_errors:
+        sub["input_errors"] = list(cond_errors)
+
+    res = dict(evaluate_pair(orig, cand, design_vin_max=sub.get("design_vin_max"), subcircuit=sub))
+    return apply_condition_gate_to_eval(res, cond_errors, missing_req)
 
 
 class PackagePreferenceModel(BaseModel):
@@ -348,7 +567,7 @@ _REVALIDATED_ERROR_TOKENS = (
 def _normalize_confirmed_item(idx: int, item: ConfirmedItemModel) -> dict[str, Any]:
     sub = item.subcircuit or {}
     # BE-04：凡属于下方会按当前值完整重校验的字段，其历史导入错误由本次重校验结果权威替代；仅保留其他独立导入错误
-    row_errors: list[str] = [
+    preserved_errors: list[str] = [
         str(e)
         for e in (item.input_errors or [])
         if str(e).strip() and not any(tok in str(e) for tok in _REVALIDATED_ERROR_TOKENS)
@@ -362,59 +581,16 @@ def _normalize_confirmed_item(idx: int, item: ConfirmedItemModel) -> dict[str, A
         parsed_qty = parse_quantity(rq, qty_errs)
         if qty_errs:
             for qe in qty_errs:
-                if qe not in row_errors:
-                    row_errors.append(qe)
+                if qe not in preserved_errors:
+                    preserved_errors.append(qe)
         elif parsed_qty != resolved_qty:
-            row_errors.append(
+            preserved_errors.append(
                 f"数量字段不一致：原始文本 Quantity='{rq}' 解析为 {parsed_qty}，但提交数量为 {resolved_qty}"
             )
         else:
             resolved_qty = parsed_qty
 
-    def _pnum(key: str, kind: str, label: str) -> Optional[float]:
-        val = sub.get(key)
-        if val is None or val == "":
-            return None
-        return parse_unit_float(str(val), kind, label, row_errors)
-
-    vin_max = _pnum("design_vin_max", "voltage", "Design_Vin_Max")
-    vin_min = _pnum("design_vin_min", "voltage", "Design_Vin_Min")
-    vout_target = _pnum("vout_target", "voltage", "Vout_Target")
-    iload_a = _pnum("iload_a", "current", "Iload_A")
-    rtop_kohm = _pnum("rtop_kohm", "resistance_kohm", "Rtop_kohm")
-    rbot_kohm = _pnum("rbot_kohm", "resistance_kohm", "Rbot_kohm")
-
-    # F03：显式拒绝非正数电压/电阻/负电流，禁止 0V 被静默折叠回退
-    if vin_max is not None and vin_max <= 0:
-        row_errors.append(f"最高输入电压 Design_Vin_Max({vin_max}V) 必须大于 0V")
-    if vin_min is not None and vin_min <= 0:
-        row_errors.append(f"最低输入电压 Design_Vin_Min({vin_min}V) 必须大于 0V")
-    if vin_max is not None and vin_min is not None and vin_min > vin_max:
-        row_errors.append(f"最低输入电压 Design_Vin_Min({vin_min}V) 不能大于最高输入电压 Design_Vin_Max({vin_max}V)")
-    if vout_target is not None and vout_target <= 0:
-        row_errors.append(f"目标输出电压 Vout_Target({vout_target}V) 必须大于 0V")
-    if iload_a is not None and iload_a < 0:
-        row_errors.append(f"负载电流 Iload_A({iload_a}A) 不能为负数")
-    if rbot_kohm is not None and rbot_kohm <= 0:
-        row_errors.append(f"反馈下分压电阻 Rbot_kohm({rbot_kohm}kΩ) 必须大于 0")
-
-    raw_vin_mode = sub.get("vin_mode")
-    vin_mode_norm, vin_mode_err = normalize_enum_field("vin_mode", raw_vin_mode)
-    if vin_mode_err:
-        row_errors.append(vin_mode_err)
-        vin_mode = str(raw_vin_mode or "").strip().lower()
-    else:
-        vin_mode = vin_mode_norm or "fixed"
-        if vin_mode == "range" and vin_min is None:
-            row_errors.append("波动输入模式 (vin_mode=range) 必须填写最低输入电压 Design_Vin_Min，禁止以最高电压替代低压边界")
-
-    # N01：归一化中英文枚举别名并拒绝未知枚举
-    cout_norm, cout_err = normalize_enum_field("cout_type", sub.get("cout_type"))
-    if cout_err:
-        row_errors.append(cout_err)
-    en_norm, en_err = normalize_enum_field("en_net", sub.get("en_net"))
-    if en_err:
-        row_errors.append(en_err)
+    norm_sub, row_errors, _ = normalize_and_validate_subcircuit(sub, existing_errors=preserved_errors)
 
     return {
         "row_number": idx + 1,
@@ -426,18 +602,18 @@ def _normalize_confirmed_item(idx: int, item: ConfirmedItemModel) -> dict[str, A
         "quantity": resolved_qty,
         "raw_quantity": item.raw_quantity,
         "comment": str(sub.get("comment") or "").strip(),
-        "vin_mode": vin_mode,
-        "design_vin_max": vin_max,
-        "design_vin_min": vin_min,
-        "vout_target": vout_target,
-        "iload_a": iload_a,
-        "tamb_c": _pnum("tamb_c", "temp", "Tamb_C"),
-        "rtop_kohm": rtop_kohm,
-        "rbot_kohm": rbot_kohm,
-        "inductor_uh": _pnum("inductor_uh", "inductance_uh", "Inductor_uH"),
-        "cout_type": cout_norm,
-        "en_net": en_norm,
-        "mcu_io_v": _pnum("mcu_io_v", "voltage", "MCU_IO_V"),
+        "vin_mode": norm_sub["vin_mode"],
+        "design_vin_max": norm_sub["design_vin_max"],
+        "design_vin_min": norm_sub["design_vin_min"],
+        "vout_target": norm_sub["vout_target"],
+        "iload_a": norm_sub["iload_a"],
+        "tamb_c": norm_sub["tamb_c"],
+        "rtop_kohm": norm_sub["rtop_kohm"],
+        "rbot_kohm": norm_sub["rbot_kohm"],
+        "inductor_uh": norm_sub["inductor_uh"],
+        "cout_type": norm_sub["cout_type"],
+        "en_net": norm_sub["en_net"],
+        "mcu_io_v": norm_sub["mcu_io_v"],
         "input_errors": row_errors,
     }
 
@@ -832,6 +1008,7 @@ async def upload_and_ingest_datasheet(
     hint_mpn: str = Form(""),
     origin_type: str = Form("domestic"),
     unit_price_cny: Optional[float] = Form(None),
+    category: str = Form(""),
     _actor: Actor = Depends(require_engineer),
     db: Session = Depends(get_db),
 ):
@@ -851,6 +1028,7 @@ async def upload_and_ingest_datasheet(
                 hint_mpn,
                 origin_type,
                 unit_price_cny,
+                category,
             )
         except PermissionError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -1008,37 +1186,23 @@ async def deep_verify_live_pair(
             payload.cand_category or "",
         )
 
-        sub = dict(payload.subcircuit or {})
-        design_vin = sub.get("design_vin_max")
-        try:
-            design_vin_f = float(design_vin) if design_vin is not None and design_vin != "" else None
-        except (TypeError, ValueError):
-            design_vin_f = None
+        # P1-02：深度核验与确认审查、直比入口共用同一套工况解析、枚举归一化与条件必填校验
+        sub, cond_errors, missing_req = normalize_and_validate_subcircuit(
+            payload.subcircuit, category=orig_comp.category
+        )
+        if cond_errors:
+            sub["input_errors"] = list(cond_errors)
 
         eval_res = dict(
             await anyio.to_thread.run_sync(
                 evaluate_pair,
                 orig_comp,
                 cand_comp,
-                design_vin_f,
+                sub.get("design_vin_max"),
                 sub,
             )
         )
-
-        missing_req = get_missing_required_conditions(orig_comp.category, sub)
-        if missing_req:
-            miss_msg = f"缺少必填工况字段: {', '.join(missing_req)}（禁止自动采纳，请补全后复审）"
-            eval_res["missing_required_fields"] = missing_req
-            eval_res["can_adopt_zero_mod"] = False
-            eval_res["can_adopt_max_saving"] = False
-            if eval_res.get("status") != "RED":
-                eval_res["status"] = "REVIEW_REQUIRED"
-            issues = list(eval_res.get("issues") or [])
-            if miss_msg not in issues:
-                issues.insert(0, miss_msg)
-            eval_res["issues"] = issues
-            if eval_res.get("status") == "REVIEW_REQUIRED":
-                eval_res["engineering_advice"] = "【待工程复核 · 禁止自动采纳】" + "；".join(issues) + "。"
+        eval_res = apply_condition_gate_to_eval(eval_res, cond_errors, missing_req)
 
         if payload.package_preference is not None:
             eval_res["package_match"] = evaluate_package_match(
@@ -1047,41 +1211,82 @@ async def deep_verify_live_pair(
                 payload.package_preference.model_dump(),
             )
 
-        # P1-3：若传入 audit_id 且归属当前会话或工程师，同步回写 BomAudit.result_json，确保 Excel 导出与界面一致
+        # P1-01：按原审查记录绑定器件、工况与策略；工况改变时拒绝覆盖原记录；允许更新时在单一事务内完整重排并同步明细、汇总与数据库列
         persisted_audit = False
+        persist_skipped_reason: Optional[str] = None
+        updated_audit: Optional[dict[str, Any]] = None
         if payload.audit_id:
-            audit_row = db.query(BomAudit).filter(BomAudit.id == payload.audit_id).first()
-            if audit_row and (actor.is_engineer or (audit_row.owner_id and audit_row.owner_id == actor.actor_id)):
-                try:
-                    stored = json.loads(audit_row.result_json)
-                    updated = False
-                    for entry in stored.get("items") or []:
-                        e_uid = entry.get("item_uid") or (entry.get("bom_item") or {}).get("item_uid") or ""
-                        e_mpn = str((entry.get("bom_item") or {}).get("mpn") or "")
-                        if (payload.item_uid and e_uid == payload.item_uid) or (
-                            not payload.item_uid and e_mpn.lower() == payload.orig_mpn.strip().lower()
-                        ):
-                            cands = entry.get("all_candidates") or []
-                            replaced = False
-                            for i, c in enumerate(cands):
-                                if str(c.get("cand_mpn") or "").lower() == payload.cand_mpn.strip().lower():
-                                    cands[i] = eval_res
-                                    replaced = True
+            async with AUDIT_PERSIST_LOCK:
+                audit_row = db.query(BomAudit).filter(BomAudit.id == payload.audit_id).first()
+                if audit_row and (actor.is_engineer or (audit_row.owner_id and audit_row.owner_id == actor.actor_id)):
+                    try:
+                        stored = json.loads(audit_row.result_json)
+                        entries = stored.get("items") or []
+                        target_entry = None
+                        if payload.item_uid:
+                            for entry in entries:
+                                e_uid = entry.get("item_uid") or (entry.get("bom_item") or {}).get("item_uid") or ""
+                                if e_uid == payload.item_uid:
+                                    target_entry = entry
                                     break
-                            if not replaced:
-                                cands.insert(0, eval_res)
-                            entry["all_candidates"] = cands
-                            if not entry.get("best_candidate") or str(entry["best_candidate"].get("cand_mpn") or "").lower() == payload.cand_mpn.strip().lower():
-                                entry["best_candidate"] = eval_res
-                                entry["best_status"] = eval_res["status"]
-                            updated = True
-                            break
-                    if updated:
-                        audit_row.result_json = json.dumps(stored, ensure_ascii=False)
-                        db.commit()
-                        persisted_audit = True
-                except Exception:
-                    pass
+                        else:
+                            matched_by_mpn = [
+                                entry
+                                for entry in entries
+                                if str((entry.get("bom_item") or {}).get("mpn") or "").strip().lower()
+                                == payload.orig_mpn.strip().lower()
+                            ]
+                            if len(matched_by_mpn) == 1:
+                                target_entry = matched_by_mpn[0]
+                            elif len(matched_by_mpn) > 1:
+                                persist_skipped_reason = "原审查记录存在多个同型号位号，未指定 item_uid，已拒绝模糊回写"
+
+                        if target_entry is not None:
+                            entry_orig_mpn = str((target_entry.get("bom_item") or {}).get("mpn") or "").strip().lower()
+                            if entry_orig_mpn != payload.orig_mpn.strip().lower():
+                                persist_skipped_reason = "原厂器件型号与原审查记录不一致，已拒绝覆盖原审查记录"
+                            elif not subcircuits_match(target_entry.get("bom_item"), sub):
+                                persist_skipped_reason = "当前工况与原审查记录不一致，已拒绝覆盖原审查记录，请重新提交预审生成新记录"
+                            else:
+                                # 使用原审查记录保存的封装策略统一计算 package_match，保证排序口径一致
+                                stored_pkg_pref = stored.get("package_preference")
+                                if stored_pkg_pref is not None:
+                                    eval_res["package_match"] = evaluate_package_match(
+                                        orig_comp.package,
+                                        cand_comp.package,
+                                        stored_pkg_pref,
+                                    )
+
+                                cands = list(target_entry.get("all_candidates") or [])
+                                replaced = False
+                                for i, c in enumerate(cands):
+                                    if str(c.get("cand_mpn") or "").strip().lower() == payload.cand_mpn.strip().lower():
+                                        cands[i] = eval_res
+                                        replaced = True
+                                        break
+                                if not replaced:
+                                    cands.insert(0, eval_res)
+                                target_entry["all_candidates"] = cands
+                                target_entry["matched"] = True
+
+                                # 完整重排、重判 adopted、重算所有计数与成本汇总
+                                recompute_audit_summary(stored)
+                                audit_row.result_json = json.dumps(stored, ensure_ascii=False)
+                                audit_row.total_items = int(stored["total_items"])
+                                audit_row.green_count = int(stored["green_count"])
+                                audit_row.yellow_count = int(stored["yellow_count"]) + int(stored.get("review_count", 0))
+                                audit_row.red_count = int(stored["red_count"])
+                                audit_row.unmatched_count = int(stored["unmatched_count"])
+                                audit_row.cost_before_cny = float(stored["cost_before_cny"])
+                                audit_row.cost_after_cny = float(stored["cost_after_cny"])
+                                audit_row.cost_saving_pct = float(stored["cost_saving_pct"])
+                                db.commit()
+                                persisted_audit = True
+                                updated_audit = dict(stored)
+                                updated_audit["audit_id"] = audit_row.id
+                    except Exception:
+                        db.rollback()
+                        persist_skipped_reason = "回写审查记录事务失败，已回滚"
 
         return {
             "orig_status": orig_state,
@@ -1089,6 +1294,8 @@ async def deep_verify_live_pair(
             "orig_ingest": orig_ingest,
             "cand_ingest": cand_ingest,
             "persisted_audit": persisted_audit,
+            "persist_skipped_reason": persist_skipped_reason,
+            "updated_audit": updated_audit,
             "evaluation": eval_res,
         }
 

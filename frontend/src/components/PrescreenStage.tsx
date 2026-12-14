@@ -67,14 +67,28 @@ export const PrescreenStage = memo(function PrescreenStage({
   const uploadLoading = prescreenPending === "upload";
   const demoLoading = prescreenPending === "demo";
   const busy = prescreenPending !== null || singleSchemaBusy;
-  const selectedCount = useMemo(
-    () => (sourceKind === "single" ? items.length : items.filter((i) => i.selected).length),
-    [items, sourceKind]
-  );
-  const allSelected = items.length > 0 && selectedCount === items.length;
-  const totalMissingItems = useMemo(
-    () => items.filter((it) => countMissingRequired(it) > 0 || (it.input_errors?.length ?? 0) > 0).length,
+  const selectableItems = useMemo(
+    () => items.filter((i) => !i.is_already_domestic),
     [items]
+  );
+  const alreadyDomesticCount = useMemo(
+    () => items.filter((i) => Boolean(i.is_already_domestic)).length,
+    [items]
+  );
+  const selectedCount = useMemo(
+    () =>
+      sourceKind === "single"
+        ? selectableItems.length
+        : selectableItems.filter((i) => i.selected).length,
+    [selectableItems, sourceKind]
+  );
+  const allSelected = selectableItems.length > 0 && selectedCount === selectableItems.length;
+  const totalMissingItems = useMemo(
+    () =>
+      selectableItems.filter(
+        (it) => countMissingRequired(it) > 0 || (it.input_errors?.length ?? 0) > 0
+      ).length,
+    [selectableItems]
   );
 
   const canProceed = !busy && selectedCount > 0;
@@ -147,7 +161,7 @@ export const PrescreenStage = memo(function PrescreenStage({
             >
               {importedComponents.map((c) => (
                 <option key={c.mpn} value={c.mpn}>
-                  {c.mpn} · {c.category} ({c.package})
+                  {c.mpn} · {c.category_label || c.category} ({c.package})
                 </option>
               ))}
             </select>
@@ -217,6 +231,11 @@ export const PrescreenStage = memo(function PrescreenStage({
                 已自动过滤 {filteredPassiveCount} 颗阻容无源件
               </span>
             ) : null}
+            {alreadyDomesticCount > 0 ? (
+              <span className="micro-badge green tabular">
+                已标出 {alreadyDomesticCount} 颗国产芯片（自动跳过）
+              </span>
+            ) : null}
             {totalMissingItems > 0 ? (
               <span className="micro-badge amber tabular">
                 {totalMissingItems} 颗待下一步补齐工况
@@ -249,14 +268,14 @@ export const PrescreenStage = memo(function PrescreenStage({
               </div>
             ) : null}
 
-            {sourceKind !== "single" && items.length > 1 ? (
+            {sourceKind !== "single" && selectableItems.length > 1 ? (
               <button
                 type="button"
                 className="locate-btn"
                 disabled={busy}
                 onClick={() => onToggleAllChecked(!allSelected)}
               >
-                {allSelected ? "取消全选" : "全选"}
+                {allSelected ? "取消全选" : "全选待替"}
               </button>
             ) : null}
           </div>
@@ -293,24 +312,26 @@ export const PrescreenStage = memo(function PrescreenStage({
               </thead>
               <tbody>
                 {items.map((it) => {
-                  const missing = countMissingRequired(it);
-                  const hasErr = (it.input_errors?.length ?? 0) > 0;
-                  const checked = sourceKind === "single" ? true : it.selected;
+                  const isDomestic = Boolean(it.is_already_domestic);
+                  const missing = isDomestic ? 0 : countMissingRequired(it);
+                  const hasErr = !isDomestic && (it.input_errors?.length ?? 0) > 0;
+                  const checked = isDomestic ? false : sourceKind === "single" ? true : it.selected;
                   return (
                     <tr
                       key={it.uid}
-                      className={checked ? "row-selected" : "row-dim"}
+                      className={isDomestic ? "row-dim" : checked ? "row-selected" : "row-dim"}
                       onClick={() => {
-                        if (sourceKind !== "single") onToggleItemChecked(it.uid);
+                        if (sourceKind !== "single" && !isDomestic) onToggleItemChecked(it.uid);
                       }}
-                      style={{ cursor: sourceKind === "single" ? "default" : "pointer" }}
+                      style={{ cursor: sourceKind === "single" || isDomestic ? "default" : "pointer" }}
                     >
                       <td>
                         <input
                           type="checkbox"
                           className="item-check"
                           checked={checked}
-                          disabled={sourceKind === "single"}
+                          disabled={sourceKind === "single" || isDomestic}
+                          title={isDomestic ? "本身已是国产芯片，无需进入替代确认" : undefined}
                           aria-label={`勾选 ${it.designator} ${it.mpn}`}
                           onClick={(e) => e.stopPropagation()}
                           onChange={() => onToggleItemChecked(it.uid)}
@@ -321,19 +342,29 @@ export const PrescreenStage = memo(function PrescreenStage({
                       </td>
                       <td className="mono" style={{ fontWeight: 620 }}>
                         {it.mpn}
-                        {it.catalog_source === "live_lcsc" ? (
+                        {isDomestic ? (
+                          <span className="micro-badge green" style={{ marginLeft: 6, fontSize: 10, padding: "0 6px" }}>
+                            已是国产{it.manufacturer ? ` · ${it.manufacturer}` : ""}
+                          </span>
+                        ) : it.catalog_source === "live_lcsc" ? (
                           <span className="micro-badge blue" style={{ marginLeft: 6, fontSize: 10, padding: "0 5px" }}>
                             实时库
                           </span>
                         ) : null}
                       </td>
-                      <td style={{ color: "var(--ink-2)" }}>{it.matched_category || "待识别"}</td>
+                      <td style={{ color: "var(--ink-2)" }}>
+                        {it.category_label || it.matched_category || "待识别"}
+                      </td>
                       <td className="mono" style={{ color: "var(--ink-2)" }}>
                         {(it.package || "-").split("_")[0]}
                       </td>
                       <td className="tabular">{it.raw_quantity ?? it.quantity}</td>
                       <td style={{ textAlign: "right" }}>
-                        {hasErr ? (
+                        {isDomestic ? (
+                          <span className="micro-badge green">
+                            <CheckIcon size={11} /> 无需替代 · 已跳过
+                          </span>
+                        ) : hasErr ? (
                           <span className="micro-badge red">输入待修正</span>
                         ) : missing > 0 ? (
                           <span className="micro-badge amber">缺 {missing} 项必填 · 下一步补齐</span>
@@ -353,7 +384,11 @@ export const PrescreenStage = memo(function PrescreenStage({
 
         {/* 底部主操作栏 */}
         <div className="stage-action-bar">
-          {!busy && items.length > 0 && selectedCount === 0 ? (
+          {!busy && items.length > 0 && selectableItems.length === 0 ? (
+            <span className="stage-action-meta" style={{ color: "var(--green)", fontWeight: 600 }}>
+              本份 BOM 识别到的核心 IC 均已国产化，无需进入替代确认。
+            </span>
+          ) : !busy && items.length > 0 && selectedCount === 0 ? (
             <span className="stage-action-meta">请至少选中 1 颗待替器件以进入下一步</span>
           ) : null}
           <button

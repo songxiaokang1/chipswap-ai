@@ -1,4 +1,4 @@
-import { memo } from "react";
+import { memo, useEffect, useState } from "react";
 import type {
   AuditEntry,
   CandidateEvaluation,
@@ -47,12 +47,16 @@ function mapRuleToParamKeys(ruleId: string): string[] {
       return ["r_theta_ja", "tj_max", "temp_max"];
     case "R_LDO_ESR":
       return ["cout_mlcc_ok", "vout"];
+    case "R_BUCK_RIPPLE":
     case "R_INDUCTOR_RIPPLE":
       return ["fsw", "iout_max"];
     case "R_LOGIC_MARGIN":
       return ["vih_min", "voh_min", "vin_max"];
+    case "R_PINOUT_COVERAGE":
+    case "R_INPUT_VALID":
+      return [];
     default:
-      return ["vin_max", "vref", "vout"];
+      return [];
   }
 }
 
@@ -86,6 +90,15 @@ export const AuditResultPanel = memo(function AuditResultPanel({
   deepVerifyBusy = false,
   loading,
 }: AuditResultPanelProps) {
+  const entryKey = entry
+    ? entry.item_uid || entry.bom_item.item_uid || `${entry.bom_item.designator}-${entry.bom_item.mpn}`
+    : "";
+  const [showBlocked, setShowBlocked] = useState(false);
+
+  useEffect(() => {
+    setShowBlocked(false);
+  }, [entryKey]);
+
   if (loading && !entry) {
     return (
       <section className="glass-panel panel-enter" aria-label="候选与预审结论">
@@ -148,14 +161,22 @@ export const AuditResultPanel = memo(function AuditResultPanel({
   }
 
   const candidates = entry.all_candidates || [];
+  const usableCandidates = candidates.filter((c) => c.status !== "RED");
+  const blockedCandidates = candidates.filter((c) => c.status === "RED");
+  const visiblePrimaryCandidates = usableCandidates.length > 0 ? usableCandidates : blockedCandidates;
   const cand = selectedCandidate ?? entry.best_candidate ?? candidates[0] ?? null;
 
   const triggerCheckEvidence = (chk: SubcircuitCheck) => {
     if (!cand) return;
     const keys = mapRuleToParamKeys(chk.rule_id);
-    const matchedParam =
-      cand.param_comparisons.find((p) => keys.includes(p.param_key)) ??
-      cand.param_comparisons[0];
+    let matchedParam = undefined;
+    for (const k of keys) {
+      const found = cand.param_comparisons.find((p) => p.param_key === k);
+      if (found) {
+        matchedParam = found;
+        break;
+      }
+    }
     if (matchedParam) {
       onLocateEvidence(chk.rule_id, {
         pdf: matchedParam.cand.pdf || cand.cand_pdf,
@@ -172,7 +193,7 @@ export const AuditResultPanel = memo(function AuditResultPanel({
         pdf: cand.cand_pdf,
         page: 2,
         keyword: "",
-        title: chk.dimension,
+        title: `${chk.dimension}（无直接对应参数高亮）`,
         valueText: chk.result,
         snippet: chk.detail,
         side: "cand",
@@ -253,9 +274,18 @@ export const AuditResultPanel = memo(function AuditResultPanel({
         </div>
       ) : (
         <>
-          {/* 候选芯片磨砂玻璃对比卡片 */}
+          {usableCandidates.length === 0 && blockedCandidates.length > 0 ? (
+            <div className="notice-strip warn" style={{ marginBottom: 10 }}>
+              <span>
+                当前工况下暂无可用国产替代（已核验并拦截 {blockedCandidates.length} 颗不兼容候选）。
+                请重点检查本位号输入的供电电压等工况是否填写正确；下方仅展示被拦截记录供排错参考。
+              </span>
+            </div>
+          ) : null}
+
+          {/* 候选芯片磨砂玻璃对比卡片：有可用候选时仅默认展示可用方案，RED 硬阻断折叠收纳 */}
           <div className="cand-grid" role="tablist" aria-label="国产候选方案切换">
-            {candidates.map((c) => {
+            {visiblePrimaryCandidates.map((c) => {
               const isSelected = c.cand_mpn === cand.cand_mpn;
               const score = modTolerance === "L0" ? c.scores.zero_mod : c.scores.max_saving;
               const badgeTone =
@@ -307,6 +337,74 @@ export const AuditResultPanel = memo(function AuditResultPanel({
               );
             })}
           </div>
+
+          {usableCandidates.length > 0 && blockedCandidates.length > 0 ? (
+            <div style={{ marginTop: 8, marginBottom: 4 }}>
+              <button
+                type="button"
+                className="locate-btn"
+                onClick={() => setShowBlocked((v) => !v)}
+                style={{ fontSize: 11.5 }}
+              >
+                {showBlocked
+                  ? `收起已拦截的不兼容候选 (${blockedCandidates.length})`
+                  : `已由 CA-ZDSA 自动过滤 ${blockedCandidates.length} 颗不可用/硬阻断候选（点击查看拦截依据）`}
+              </button>
+              {showBlocked ? (
+                <div
+                  className="cand-grid"
+                  role="tablist"
+                  aria-label="已拦截的不兼容候选审计记录"
+                  style={{ marginTop: 8, opacity: 0.85 }}
+                >
+                  {blockedCandidates.map((c) => {
+                    const isSelected = c.cand_mpn === cand.cand_mpn;
+                    const score = modTolerance === "L0" ? c.scores.zero_mod : c.scores.max_saving;
+                    return (
+                      <button
+                        key={c.cand_mpn}
+                        type="button"
+                        role="tab"
+                        aria-selected={isSelected}
+                        className={`cand-card${isSelected ? " active" : ""}`}
+                        onClick={() => onSelectCandidate(c.cand_mpn)}
+                      >
+                        <div className="cand-card-top">
+                          <span className="cand-name">{c.cand_mpn}</span>
+                          <span className="micro-badge red">
+                            <span className="dot dot-red" />
+                            RED · 硬阻断
+                          </span>
+                        </div>
+                        <div className="cand-card-bottom tabular">
+                          <span className="cand-metrics">
+                            <span>
+                              {c.price_saving_pct > 0 ? (
+                                <>
+                                  降本 <strong style={{ color: "var(--green)" }}>{c.price_saving_pct}%</strong>
+                                </>
+                              ) : c.price_saving_pct < 0 ? (
+                                <>
+                                  溢价 <strong style={{ color: "var(--amber)" }}>+{Math.abs(c.price_saving_pct)}%</strong>
+                                </>
+                              ) : (
+                                <>
+                                  价格 <strong>持平</strong>
+                                </>
+                              )}
+                            </span>
+                            <span>
+                              评分<strong>{Math.round(score)}</strong>
+                            </span>
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
 
           {/* 精密 ECO / 预审指令条 */}
           {cand.eco_patches.length > 0 ? (

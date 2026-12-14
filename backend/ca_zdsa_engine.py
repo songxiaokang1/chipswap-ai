@@ -59,6 +59,7 @@ def run_ca_zdsa_verification(
     pin_to_pin: bool,
     partial_pinout: bool,
     subcircuit: dict[str, Any],
+    pin_check_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     checks: list[dict[str, Any]] = []
     eco_patches: list[dict[str, Any]] = []
@@ -137,24 +138,90 @@ def run_ca_zdsa_verification(
 
     if partial_pinout:
         bump_mod(2)
-        unpatched_warnings.append("多引脚器件仅核验关键电源/调试子集引脚，需人工复核其余业务引脚与固件配置")
-        if same_pkg:
+        pcs = pin_check_summary or {}
+        conflict_pins: list[int] = list(pcs.get("conflict_pins") or [])
+        missing_pins: list[int] = list(pcs.get("missing_pins") or [])
+        compared_count = int(pcs.get("compared_count", -1))
+
+        if same_pkg and conflict_pins:
+            pin_list_str = ", ".join(f"Pin {p}" for p in conflict_pins)
+            unpatched_warnings.append(
+                f"多引脚器件关键子集引脚存在功能冲突（{pin_list_str}），严禁原位直贴，并须人工复核其余业务引脚与固件配置"
+            )
+            eco_patches.append(
+                {
+                    "type": "同封装关键引脚冲突与外设复核 (L2需人工复核)",
+                    "target": subcircuit.get("designator", "U?"),
+                    "action": f"封装保持 {orig_pkg} 不变，但已核验关键引脚中 {pin_list_str} 存在功能冲突（原板直贴有短路风险）；须先修改引脚连线并人工复核其余业务引脚复用功能与固件配置",
+                    "verified": False,
+                }
+            )
+            add_check(
+                "R_PINOUT_COVERAGE",
+                "全引脚与外设覆盖度",
+                "Pinout_Coverage == 100% & Key_Pins_Match",
+                f"关键子集引脚冲突 ({pin_list_str})",
+                "RED",
+                f"多引脚复杂器件仅覆盖关键子集引脚，且其中 {pin_list_str} 功能冲突，存在短路烧板风险，严禁直接替换。",
+            )
+        elif same_pkg and missing_pins:
+            miss_list_str = ", ".join(f"Pin {p}" for p in missing_pins)
+            unpatched_warnings.append(
+                f"多引脚器件关键子集引脚存在单侧缺漏（{miss_list_str}），须对照手册核对缺失引脚并复核其余业务引脚与固件配置"
+            )
+            eco_patches.append(
+                {
+                    "type": "多引脚缺漏核对与外设复核 (L2工程复核)",
+                    "target": subcircuit.get("designator", "U?"),
+                    "action": f"封装保持 {orig_pkg} 不变，已核验关键引脚存在单侧缺漏（{miss_list_str}）；须对照原厂手册核对缺失引脚及其余业务引脚复用功能与固件配置",
+                    "verified": False,
+                }
+            )
+            add_check(
+                "R_PINOUT_COVERAGE",
+                "全引脚与外设覆盖度",
+                "Pinout_Coverage == 100%",
+                f"子集引脚单侧缺漏 ({miss_list_str})",
+                "REVIEW_REQUIRED",
+                f"多引脚复杂器件仅覆盖关键子集引脚，且 {miss_list_str} 存在单侧缺漏，须人工核对完整手册引脚图。",
+            )
+        elif same_pkg and compared_count == 0:
+            unpatched_warnings.append("多引脚器件尚未提取有效关键引脚定义，须人工核对完整引脚图与固件配置")
             eco_patches.append(
                 {
                     "type": "多引脚外设与固件复核 (L2工程复核)",
                     "target": subcircuit.get("designator", "U?"),
-                    "action": f"封装保持 {orig_pkg} 不变，已核验关键电源/调试引脚均匹配；须人工复核其余业务引脚复用功能与固件配置",
+                    "action": f"封装保持 {orig_pkg} 不变，但尚未提取有效关键引脚比对记录；须人工核对完整引脚定义与固件配置",
                     "verified": False,
                 }
             )
-        add_check(
-            "R_PINOUT_COVERAGE",
-            "全引脚与外设覆盖度",
-            "Pinout_Coverage == 100%",
-            "子集引脚核验 (需工程复核)",
-            "YELLOW",
-            "多引脚复杂器件（MCU/桥接芯片）仅完成电源与核心引脚比对，需人工复核其余外设引脚与固件配置。",
-        )
+            add_check(
+                "R_PINOUT_COVERAGE",
+                "全引脚与外设覆盖度",
+                "Pinout_Coverage == 100%",
+                "缺少关键引脚数据 (待复核)",
+                "REVIEW_REQUIRED",
+                "多引脚复杂器件缺少有效引脚比对数据，需人工核对完整手册引脚图与外设复用。",
+            )
+        else:
+            unpatched_warnings.append("多引脚器件仅核验关键电源/调试子集引脚，需人工复核其余业务引脚与固件配置")
+            if same_pkg:
+                eco_patches.append(
+                    {
+                        "type": "多引脚外设与固件复核 (L2工程复核)",
+                        "target": subcircuit.get("designator", "U?"),
+                        "action": f"封装保持 {orig_pkg} 不变，已核验关键电源/调试引脚均匹配；须人工复核其余业务引脚复用功能与固件配置",
+                        "verified": False,
+                    }
+                )
+            add_check(
+                "R_PINOUT_COVERAGE",
+                "全引脚与外设覆盖度",
+                "Pinout_Coverage == 100%",
+                "子集引脚核验 (需工程复核)",
+                "YELLOW",
+                "多引脚复杂器件（MCU/桥接芯片）仅完成电源与核心引脚比对，需人工复核其余外设引脚与固件配置。",
+            )
 
     raw_vin_max = subcircuit.get("design_vin_max")
     raw_vin_min = subcircuit.get("design_vin_min")

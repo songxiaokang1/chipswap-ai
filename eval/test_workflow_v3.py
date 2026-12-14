@@ -581,7 +581,212 @@ def run_all_tests() -> None:
         )
         print("  [WF-PASS] 09-GATE-AND-DEEP-VERIFY BE-01/02/04 门禁回归 + deep-verify-live SSRF拦截与闭环重算通过")
 
-    print("================ 三步式工作流 v3.0 验收完成: 9/9 PASS ================")
+        # ------------------------------------------------------------------
+        # 10. 审查报告回归：P1-01(深度核验回写一致性) / P1-02(三入口工况校验一致) /
+        #     P2-01(缓存指纹覆盖 highlight_keyword & evidence_snippet) /
+        #     P2-03(子集引脚冲突与缺漏说明准确性)
+        # ------------------------------------------------------------------
+        base_sub_p1 = {
+            "design_vin_max": 12,
+            "vout_target": 3.3,
+            "iload_a": 0.5,
+            "rtop_kohm": 31.6,
+            "rbot_kohm": 10,
+            "inductor_uh": 10,
+            "en_net": "VIN",
+            "tamb_c": 25,
+        }
+
+        # P1-02: fixed / range(缺下限) / unknown 三种模式在确认审查、直比、深度核验三入口完全一致
+        for mode_val, expect_status, expect_zero_adopt in (
+            ("fixed", "GREEN", True),
+            ("range", "RED", False),
+            ("unknown", "RED", False),
+        ):
+            sub_case = {**base_sub_p1, "vin_mode": mode_val}
+            r_conf = client.post(
+                "/api/workflow/audit-confirmed",
+                json={
+                    "items": [{"item_uid": f"U-P102-{mode_val}", "designator": "U2", "mpn": "MP2359DJ-LF-Z", "package": "SOT-23-6", "quantity": 1, "subcircuit": sub_case}],
+                    "mod_tolerance": "L0",
+                    "package_preference": {"policy": "strict_same", "preferred_packages": [], "filter_mode": "soft_boost"},
+                },
+            )
+            assert_true(r_conf.status_code == 200, f"P1-02 确认审查失败({mode_val}): {r_conf.text}")
+            c_entry = r_conf.json()["items"][0]
+            c_best = c_entry["best_candidate"]
+
+            r_cmp = client.get(
+                "/api/compare",
+                params={"orig_mpn": "MP2359DJ-LF-Z", "cand_mpn": "RY8310", **sub_case},
+            )
+            assert_true(r_cmp.status_code == 200, f"P1-02 直比失败({mode_val}): {r_cmp.text}")
+            d_cmp = r_cmp.json()
+
+            r_dv_p102 = client.post(
+                "/api/workflow/deep-verify-live",
+                json={"orig_mpn": "MP2359DJ-LF-Z", "cand_mpn": "RY8310", "subcircuit": sub_case},
+            )
+            assert_true(r_dv_p102.status_code == 200, f"P1-02 深度核验失败({mode_val}): {r_dv_p102.text}")
+            d_dv_ev = r_dv_p102.json()["evaluation"]
+
+            assert_true(
+                c_best["status"] == expect_status and d_cmp["status"] == expect_status and d_dv_ev["status"] == expect_status,
+                f"P1-02 模式 {mode_val} 三入口状态不一致: conf={c_best['status']}, cmp={d_cmp['status']}, dv={d_dv_ev['status']}",
+            )
+            assert_true(
+                bool(c_best["can_adopt_zero_mod"]) is expect_zero_adopt
+                and bool(d_cmp["can_adopt_zero_mod"]) is expect_zero_adopt
+                and bool(d_dv_ev["can_adopt_zero_mod"]) is expect_zero_adopt,
+                f"P1-02 模式 {mode_val} 三入口采纳标志不一致",
+            )
+
+        # P1-01(a): 深度核验改变工况时拒绝覆盖原审查记录，原记录与 Excel 保持一致
+        r_p101_base = client.post(
+            "/api/workflow/audit-confirmed",
+            json={
+                "items": [{"item_uid": "U-P101-A", "designator": "U2", "mpn": "MP2359DJ-LF-Z", "package": "SOT-23-6", "quantity": 2, "subcircuit": {**base_sub_p1, "vin_mode": "fixed"}}],
+                "mod_tolerance": "L0",
+                "package_preference": {"policy": "strict_same", "preferred_packages": [], "filter_mode": "soft_boost"},
+            },
+        )
+        assert_true(r_p101_base.status_code == 200, "P1-01 基准审查失败")
+        base_audit = r_p101_base.json()
+        base_aid = base_audit["audit_id"]
+        assert_true(base_audit["items"][0]["adopted"] is True and base_audit["green_count"] == 1, "P1-01 基准应为绿灯采纳")
+
+        r_p101_changed = client.post(
+            "/api/workflow/deep-verify-live",
+            json={
+                "orig_mpn": "MP2359DJ-LF-Z",
+                "cand_mpn": "RY8310",
+                "subcircuit": {**base_sub_p1, "vin_mode": "range", "design_vin_min": 4},
+                "audit_id": base_aid,
+                "item_uid": "U-P101-A",
+            },
+        )
+        assert_true(r_p101_changed.status_code == 200, "P1-01 改工况深度核验失败")
+        d_changed = r_p101_changed.json()
+        assert_true(d_changed["evaluation"]["status"] == "RED", "改工况 4V 应判 RED")
+        assert_true(d_changed["persisted_audit"] is False and d_changed.get("persist_skipped_reason"), "改工况深度核验必须拒绝覆盖原审查记录")
+
+        # P1-01(b): 同工况下器件参数变化触发绿转红回写时，明细/adopted/汇总/数据库列/Excel 必须完全一致
+        from backend.database import BomAudit, Component, ComponentPinout, ComponentSpec, SessionLocal
+        from backend.compatibility_engine import evaluate_pair
+
+        db_iso = SessionLocal()
+        orig_vin_max_val = None
+        orig_kw = None
+        orig_snip = None
+        try:
+            ry = db_iso.query(Component).filter(Component.mpn == "RY8310").first()
+            assert_true(ry is not None, "缺少 RY8310")
+            vin_spec = next((s for s in ry.specs if s.param_key == "vin_max"), None)
+            assert_true(vin_spec is not None, "RY8310 缺少 vin_max")
+            orig_vin_max_val = vin_spec.value_num
+            vin_spec.value_num = 10.0  # 12V 工况下 RY8310 应由 GREEN 转为 RED
+            db_iso.commit()
+
+            r_p101_sync = client.post(
+                "/api/workflow/deep-verify-live",
+                json={
+                    "orig_mpn": "MP2359DJ-LF-Z",
+                    "cand_mpn": "RY8310",
+                    "subcircuit": {**base_sub_p1, "vin_mode": "fixed"},
+                    "audit_id": base_aid,
+                    "item_uid": "U-P101-A",
+                },
+            )
+            assert_true(r_p101_sync.status_code == 200, "P1-01 同工况绿转红回写失败")
+            d_sync = r_p101_sync.json()
+            assert_true(d_sync["persisted_audit"] is True and d_sync.get("updated_audit") is not None, "同工况应允许回写并返回 updated_audit")
+            upd = d_sync["updated_audit"]
+            # RY8310 变 RED 后，L0 模式下无其他 GREEN 候选（SY8113BADC 是 YELLOW），应变为非采纳且绿灯归 0
+            assert_true(upd["green_count"] == 0 and upd["adopted_count"] == 0, f"绿转红后汇总未同步: {upd['green_count']}, {upd['adopted_count']}")
+            assert_true(upd["items"][0]["adopted"] is False, "绿转红后条目仍显示 adopted=True")
+
+            db_iso.expire_all()
+            row_db = db_iso.query(BomAudit).filter(BomAudit.id == base_aid).first()
+            assert_true(row_db is not None and row_db.green_count == 0, f"数据库 BomAudit.green_count 未同步: {row_db.green_count if row_db else None}")
+
+            r_exp_p101 = client.get(f"/api/bom/export/{base_aid}")
+            assert_true(r_exp_p101.status_code == 200, "P1-01 导出 Excel 失败")
+            wb_p101 = openpyxl.load_workbook(io.BytesIO(r_exp_p101.content))
+            ws_p101 = wb_p101.active
+            assert_true(ws_p101.cell(2, 7).value != "自动采纳", f"Excel 仍显示自动采纳: {ws_p101.cell(2, 7).value}")
+        finally:
+            if orig_vin_max_val is not None:
+                ry = db_iso.query(Component).filter(Component.mpn == "RY8310").first()
+                if ry:
+                    vin_spec = next((s for s in ry.specs if s.param_key == "vin_max"), None)
+                    if vin_spec:
+                        vin_spec.value_num = orig_vin_max_val
+                        db_iso.commit()
+
+        # P2-01: 仅修改 highlight_keyword 或 evidence_snippet 时缓存必须立即失效并返回新值
+        try:
+            mp = db_iso.query(Component).filter(Component.mpn == "MP2359DJ-LF-Z").first()
+            ry = db_iso.query(Component).filter(Component.mpn == "RY8310").first()
+            vref_spec = next((s for s in ry.specs if s.param_key == "vref"), None)
+            assert_true(mp is not None and ry is not None and vref_spec is not None, "P2-01 缺少基准器件")
+            orig_kw = vref_spec.highlight_keyword
+            orig_snip = vref_spec.evidence_snippet
+
+            ev1 = evaluate_pair(mp, ry, design_vin_max=12.0, subcircuit={**base_sub_p1, "vin_mode": "fixed"})
+            vref_spec.highlight_keyword = "0.800V_NEW_KW"
+            db_iso.commit()
+            db_iso.refresh(ry)
+            ev2 = evaluate_pair(mp, ry, design_vin_max=12.0, subcircuit={**base_sub_p1, "vin_mode": "fixed"})
+            kw2 = next(p["cand"]["keyword"] for p in ev2["param_comparisons"] if p["param_key"] == "vref")
+            assert_true(kw2 == "0.800V_NEW_KW", f"P2-01 改 highlight_keyword 未使缓存失效: {kw2}")
+
+            vref_spec.evidence_snippet = "NEW_SNIPPET_PROOF"
+            db_iso.commit()
+            db_iso.refresh(ry)
+            ev3 = evaluate_pair(mp, ry, design_vin_max=12.0, subcircuit={**base_sub_p1, "vin_mode": "fixed"})
+            sn3 = next(p["cand"]["snippet"] for p in ev3["param_comparisons"] if p["param_key"] == "vref")
+            assert_true(sn3 == "NEW_SNIPPET_PROOF", f"P2-01 改 evidence_snippet 未使缓存失效: {sn3}")
+        finally:
+            if orig_kw is not None or orig_snip is not None:
+                ry = db_iso.query(Component).filter(Component.mpn == "RY8310").first()
+                if ry:
+                    vref_spec = next((s for s in ry.specs if s.param_key == "vref"), None)
+                    if vref_spec:
+                        vref_spec.highlight_keyword = orig_kw
+                        vref_spec.evidence_snippet = orig_snip
+                        db_iso.commit()
+
+        # P2-03: 子集引脚冲突时 ECO 绝不能宣称“已核验关键电源/调试引脚均匹配”
+        orig_gd_pin1_role = None
+        try:
+            stm = db_iso.query(Component).filter(Component.mpn == "STM32F103C8T6").first()
+            gd = db_iso.query(Component).filter(Component.mpn == "GD32F103C8T6").first()
+            assert_true(stm is not None and gd is not None, "P2-03 缺少 MCU 器件")
+            pin1 = next((p for p in gd.pinouts if p.pin_number == 1), None)
+            assert_true(pin1 is not None, "GD32 缺少 Pin 1")
+            orig_gd_pin1_role = pin1.canonical_role
+            pin1.canonical_role = "GND" if orig_gd_pin1_role != "GND" else "VIN"
+            db_iso.commit()
+            db_iso.refresh(gd)
+
+            ev_mcu = evaluate_pair(stm, gd, design_vin_max=3.3, subcircuit={"design_vin_max": 3.3, "vin_mode": "fixed"})
+            assert_true(ev_mcu["status"] == "RED", f"P2-03 子集引脚冲突应判 RED: {ev_mcu['status']}")
+            eco_all_txt = " ".join(p.get("action", "") for p in ev_mcu.get("eco_patches") or [])
+            assert_true("均匹配" not in eco_all_txt, f"P2-03 子集引脚冲突时 ECO 仍误称均匹配: {eco_all_txt}")
+            assert_true("冲突" in eco_all_txt, f"P2-03 子集引脚冲突时 ECO 未明确指出冲突: {eco_all_txt}")
+        finally:
+            if orig_gd_pin1_role is not None:
+                gd = db_iso.query(Component).filter(Component.mpn == "GD32F103C8T6").first()
+                if gd:
+                    pin1 = next((p for p in gd.pinouts if p.pin_number == 1), None)
+                    if pin1:
+                        pin1.canonical_role = orig_gd_pin1_role
+                        db_iso.commit()
+            db_iso.close()
+
+        print("  [WF-PASS] 10-REVIEW-FIXES P1-01深度核验回写一致性 + P1-02三入口一致 + P2-01缓存指纹 + P2-03子集引脚冲突说明通过")
+
+    print("================ 三步式工作流 v3.0 验收完成: 10/10 PASS ================")
 
 
 if __name__ == "__main__":

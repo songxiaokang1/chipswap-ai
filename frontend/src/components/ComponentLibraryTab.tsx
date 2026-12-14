@@ -23,10 +23,15 @@ export const ComponentLibraryTab = memo(function ComponentLibraryTab({
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [, startTransition] = useTransition();
 
-  const categories = useMemo(
-    () => Array.from(new Set(components.map((c) => c.category))).sort(),
-    [components]
-  );
+  const categories = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const c of components) {
+      if (!map.has(c.category)) {
+        map.set(c.category, c.category_label || c.category);
+      }
+    }
+    return Array.from(map.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+  }, [components]);
 
   const filtered = useMemo(() => {
     const q = keyword.trim().toLowerCase();
@@ -67,14 +72,14 @@ export const ComponentLibraryTab = memo(function ComponentLibraryTab({
         />
         <select
           className="field-select"
-          style={{ width: 132 }}
+          style={{ width: 175 }}
           value={categoryFilter}
           onChange={(e) => setCategoryFilter(e.target.value)}
         >
           <option value="ALL">全部分类</option>
-          {categories.map((cat) => (
-            <option key={cat} value={cat}>
-              {cat}
+          {categories.map(([catKey, catLabel]) => (
+            <option key={catKey} value={catKey}>
+              {catLabel}
             </option>
           ))}
         </select>
@@ -135,7 +140,7 @@ export const ComponentLibraryTab = memo(function ComponentLibraryTab({
                       {c.origin_type === "domestic" ? "国产" : "原厂"}
                     </span>
                   </td>
-                  <td>{c.category}</td>
+                  <td>{c.category_label || c.category}</td>
                   <td className="mono">{c.package}</td>
                   <td className="tabular">¥{c.unit_price_cny.toFixed(2)}</td>
                   <td>

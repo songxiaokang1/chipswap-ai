@@ -23,6 +23,7 @@ import { XIcon } from "./components/Icons";
 import { type DraftSourceKind, PrescreenStage } from "./components/PrescreenStage";
 import { StepHeader, type WorkflowStage } from "./components/StepHeader";
 import { TopBar } from "./components/TopBar";
+import { revalidateConditionErrors } from "./utils/conditionValidation";
 import type {
   AuditEntry,
   AvailablePackages,
@@ -123,6 +124,9 @@ function dtoToWorkingItems(dtos: PrescreenItemDto[]): WorkingItem[] {
       uid: `${d.designator}-${d.mpn}-${idx}`,
       designator: d.designator,
       mpn: d.mpn,
+      manufacturer: d.manufacturer || "",
+      origin_type: d.origin_type || "unknown",
+      is_already_domestic: Boolean(d.is_already_domestic),
       lcsc_code: d.lcsc_code || "",
       catalog_source: d.catalog_source,
       matched_live: d.matched_live,
@@ -131,10 +135,11 @@ function dtoToWorkingItems(dtos: PrescreenItemDto[]): WorkingItem[] {
       quantity: d.quantity,
       raw_quantity: d.raw_quantity ?? null,
       row_number: d.row_number ?? null,
-      input_errors: d.input_errors ?? [],
+      input_errors: d.is_already_domestic ? [] : (d.input_errors ?? []),
       matched_in_db: d.matched_in_db,
       matched_category: d.matched_category,
-      selected: d.selected_by_default,
+      category_label: d.category_label,
+      selected: d.is_already_domestic ? false : d.selected_by_default,
       subcircuit,
       fieldMeta,
       condition_schema: d.condition_schema,
@@ -223,6 +228,7 @@ export default function App() {
   const prescreenSeqRef = useRef(0);
   const singleSchemaSeqRef = useRef(0);
   const auditSeqRef = useRef(0);
+  const deepVerifySeqRef = useRef(0);
   const retryPrescreenRef = useRef<(() => void) | null>(null);
 
   // ===== 4. 已完成的审查快照与交付查看状态 =====
@@ -233,15 +239,30 @@ export default function App() {
   const [evidenceFocus, setEvidenceFocus] = useState<PdfEvidenceFocus | null>(null);
   const [checkedBenchIds, setCheckedBenchIds] = useState<Set<string>>(() => new Set());
 
+  const auditSnapshotRef = useRef<AuditSnapshot | null>(null);
+  auditSnapshotRef.current = auditSnapshot;
+  const deliveryActiveUidRef = useRef("");
+  deliveryActiveUidRef.current = deliveryActiveUid;
+  const selectedCandMpnRef = useRef<string | null>(null);
+  selectedCandMpnRef.current = selectedCandMpn;
+
   const importedComponents = useMemo(
     () => components.filter((c) => c.origin_type === "imported"),
     [components]
   );
 
-  // ===== 派生状态（唯一真相源） =====
+  // ===== 派生状态（唯一真相源：已是国产的器件不进入第二步工况确认） =====
+  const confirmableItems = useMemo(
+    () => items.filter((i) => !i.is_already_domestic),
+    [items]
+  );
+
   const selectedItems = useMemo(
-    () => (sourceKind === "single" ? items : items.filter((i) => i.selected)),
-    [items, sourceKind]
+    () =>
+      sourceKind === "single"
+        ? confirmableItems
+        : confirmableItems.filter((i) => i.selected),
+    [confirmableItems, sourceKind]
   );
 
   const hasValidSnapshot = Boolean(auditSnapshot && auditSnapshot.draftVersion === draftVersion);
@@ -286,12 +307,14 @@ export default function App() {
     []
   );
 
-  // 草稿变更时统一递增版本并立即废止在途审查和旧快照
+  // 草稿变更时统一递增版本并立即废止在途审查、在途深度核验和旧快照
   const bumpDraftVersion = useCallback(() => {
     draftVersionRef.current += 1;
     setDraftVersion(draftVersionRef.current);
     auditSeqRef.current += 1;
+    deepVerifySeqRef.current += 1;
     setAuditBusy(false);
+    setDeepVerifyBusy(false);
     setAuditError(null);
     setAuditSnapshot(null);
   }, []);
@@ -632,7 +655,9 @@ export default function App() {
     (uid: string) => {
       bumpDraftVersion();
       setItems((prev) =>
-        prev.map((it) => (it.uid === uid ? { ...it, selected: !it.selected } : it))
+        prev.map((it) =>
+          it.uid === uid && !it.is_already_domestic ? { ...it, selected: !it.selected } : it
+        )
       );
     },
     [bumpDraftVersion]
@@ -641,7 +666,9 @@ export default function App() {
   const handleToggleAllChecked = useCallback(
     (checked: boolean) => {
       bumpDraftVersion();
-      setItems((prev) => prev.map((it) => ({ ...it, selected: checked })));
+      setItems((prev) =>
+        prev.map((it) => (it.is_already_domestic ? { ...it, selected: false } : { ...it, selected: checked }))
+      );
     },
     [bumpDraftVersion]
   );
@@ -652,9 +679,12 @@ export default function App() {
       setItems((prev) =>
         prev.map((it) => {
           if (it.uid !== uid) return it;
+          const nextSub = { ...it.subcircuit, [key]: value === "" ? null : value };
+          const nextErrors = revalidateConditionErrors(it.input_errors, nextSub, key);
           return {
             ...it,
-            subcircuit: { ...it.subcircuit, [key]: value === "" ? null : value },
+            subcircuit: nextSub,
+            input_errors: nextErrors,
             fieldMeta: {
               ...it.fieldMeta,
               [key]: {
@@ -715,17 +745,21 @@ export default function App() {
         const nextSub = { ...it.subcircuit };
         const nextMeta = { ...it.fieldMeta };
         let changed = false;
+        let nextErrors = it.input_errors ?? [];
         for (const f of it.condition_schema) {
           const cur = nextSub[f.key];
           const isEmpty = cur === null || cur === undefined || String(cur).trim() === "";
           if (isEmpty && defs[f.key] !== undefined) {
             nextSub[f.key] = defs[f.key];
             nextMeta[f.key] = { source: "default", confidence: "medium" };
+            nextErrors = revalidateConditionErrors(nextErrors, nextSub, f.key);
             filledCount += 1;
             changed = true;
           }
         }
-        return changed ? { ...it, subcircuit: nextSub, fieldMeta: nextMeta } : it;
+        return changed
+          ? { ...it, subcircuit: nextSub, fieldMeta: nextMeta, input_errors: nextErrors }
+          : it;
       })
     );
     if (filledCount > 0) {
@@ -878,14 +912,19 @@ export default function App() {
   const handleDeepVerifyLive = useCallback(
     async (entry: AuditEntry, cand: CandidateEvaluation) => {
       if (deepVerifyBusy) return;
+      const reqSeq = ++deepVerifySeqRef.current;
+      const reqDraftVersion = draftVersionRef.current;
+      const reqAuditId = auditSnapshotRef.current?.response.audit_id;
+      const entryUid =
+        entry.item_uid || entry.bom_item.item_uid || `${entry.bom_item.designator}-${entry.bom_item.mpn}`;
+      const reqCandMpn = cand.cand_mpn;
+
       setDeepVerifyBusy(true);
       setNotice({
         tone: "info",
         text: `正在从立创官方 CDN 拉取 ${cand.orig_mpn} 与 ${cand.cand_mpn} 规格书并执行多模态解析与 CA-ZDSA 重算...`,
       });
       try {
-        const entryUid =
-          entry.item_uid || entry.bom_item.item_uid || `${entry.bom_item.designator}-${entry.bom_item.mpn}`;
         const matchedWorking = items.find((i) => i.uid === entryUid);
         const subcircuit: Record<string, string | number | null> = matchedWorking?.subcircuit
           ? { ...matchedWorking.subcircuit }
@@ -923,60 +962,97 @@ export default function App() {
               preferred_packages: Array.from(preferredPackages),
               filter_mode: filterMode,
             },
-            audit_id: auditSnapshot?.response.audit_id,
+            audit_id: reqAuditId,
             item_uid: entryUid,
             auto_verify: Boolean(engineerKey),
           },
           engineerKey
         );
 
+        // P1-04：双重竞态校验——序号、草稿版本与审查 ID 均须匹配当前活跃快照，否则丢弃过期响应
+        if (
+          reqSeq !== deepVerifySeqRef.current ||
+          reqDraftVersion !== draftVersionRef.current ||
+          auditSnapshotRef.current?.response.audit_id !== reqAuditId
+        ) {
+          return;
+        }
+
         const upgraded = res.evaluation;
-        setAuditSnapshot((prev) => {
-          if (!prev) return prev;
-          const nextItems = prev.response.items.map((it) => {
-            const itUid = it.item_uid || it.bom_item.item_uid || `${it.bom_item.designator}-${it.bom_item.mpn}`;
-            if (itUid !== entryUid) return it;
-            const nextCands = it.all_candidates.map((c) =>
-              c.cand_mpn === cand.cand_mpn ? upgraded : c
-            );
-            const nextBest =
-              it.best_candidate?.cand_mpn === cand.cand_mpn
-                ? upgraded
-                : it.best_candidate ?? upgraded;
+        if (res.persisted_audit && res.updated_audit) {
+          // P1-01：直接使用服务端事务重算后的完整权威审查结果，保证明细、采纳、汇总与 Excel 完全一致
+          const authoritative = res.updated_audit;
+          setAuditSnapshot((prev) => {
+            if (!prev || prev.draftVersion !== reqDraftVersion || prev.response.audit_id !== reqAuditId) {
+              return prev;
+            }
             return {
-              ...it,
-              all_candidates: nextCands,
-              best_candidate: nextBest,
-              best_status: nextBest ? nextBest.status : it.best_status,
+              draftVersion: prev.draftVersion,
+              response: authoritative,
             };
           });
-          return {
-            ...prev,
-            response: {
-              ...prev.response,
-              items: nextItems,
-            },
-          };
-        });
+        } else {
+          setAuditSnapshot((prev) => {
+            if (!prev || prev.draftVersion !== reqDraftVersion || prev.response.audit_id !== reqAuditId) {
+              return prev;
+            }
+            const nextItems = prev.response.items.map((it) => {
+              const itUid = it.item_uid || it.bom_item.item_uid || `${it.bom_item.designator}-${it.bom_item.mpn}`;
+              if (itUid !== entryUid) return it;
+              const nextCands = it.all_candidates.map((c) =>
+                c.cand_mpn === reqCandMpn ? upgraded : c
+              );
+              const nextBest =
+                it.best_candidate?.cand_mpn === reqCandMpn
+                  ? upgraded
+                  : it.best_candidate ?? upgraded;
+              return {
+                ...it,
+                all_candidates: nextCands,
+                best_candidate: nextBest,
+                best_status: nextBest ? nextBest.status : it.best_status,
+              };
+            });
+            return {
+              ...prev,
+              response: {
+                ...prev.response,
+                items: nextItems,
+              },
+            };
+          });
+        }
 
-        setSelectedCandMpn(upgraded.cand_mpn);
-        setActiveRuleId(null);
-        setEvidenceFocus(buildDefaultEvidence(upgraded));
+        // P1-04：仅当用户仍停留在发起核验的同一器件和同一候选时，才更新证据焦点，避免覆盖当前查看的器件/候选
+        if (
+          deliveryActiveUidRef.current === entryUid &&
+          selectedCandMpnRef.current === reqCandMpn
+        ) {
+          setSelectedCandMpn(upgraded.cand_mpn);
+          setActiveRuleId(null);
+          setEvidenceFocus(buildDefaultEvidence(upgraded));
+        }
+
         void refreshMeta();
         setNotice({
-          tone: "info",
-          text: `已完成 ${upgraded.orig_mpn} ↔ ${upgraded.cand_mpn} 官方 PDF 深度解析与 CA-ZDSA 重算（状态：${upgraded.status}，已载入原文页码高亮）。`,
+          tone: res.persist_skipped_reason ? "warn" : "info",
+          text: res.persist_skipped_reason
+            ? `已完成 ${upgraded.orig_mpn} ↔ ${upgraded.cand_mpn} 深度核验（状态：${upgraded.status}），但${res.persist_skipped_reason}。`
+            : `已完成 ${upgraded.orig_mpn} ↔ ${upgraded.cand_mpn} 官方 PDF 深度解析与 CA-ZDSA 重算（状态：${upgraded.status}，已载入原文页码高亮）。`,
         });
       } catch (err) {
+        if (reqSeq !== deepVerifySeqRef.current) return;
         setNotice({
           tone: "warn",
           text: err instanceof Error ? `官方 PDF 深度核验失败：${err.message}` : "官方 PDF 深度核验失败",
         });
       } finally {
-        setDeepVerifyBusy(false);
+        if (reqSeq === deepVerifySeqRef.current) {
+          setDeepVerifyBusy(false);
+        }
       }
     },
-    [auditSnapshot?.response.audit_id, deepVerifyBusy, filterMode, items, packagePolicy, preferredPackages, refreshMeta]
+    [deepVerifyBusy, filterMode, items, packagePolicy, preferredPackages, refreshMeta]
   );
 
   // ===== 阶段 3 交付查看交互 =====
@@ -1195,7 +1271,7 @@ export default function App() {
           ) : stage === 2 ? (
             <ConfirmStage
               sourceKind={sourceKind}
-              items={items}
+              items={confirmableItems}
               activeUid={activeUid}
               onSelectItem={setActiveUid}
               onToggleItemChecked={handleToggleItemChecked}

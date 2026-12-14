@@ -1,5 +1,6 @@
 import type {
   CandidateEvaluation,
+  CategoryCatalogItem,
   ComponentRecord,
   ConditionSchemaResponse,
   ConfirmedAuditResponse,
@@ -111,11 +112,17 @@ export function buildDatasheetRenderUrl(pdf: string, page: number, keyword: stri
   return `/api/datasheets/render?${qs.toString()}`;
 }
 
+export async function fetchComponentCategories(): Promise<CategoryCatalogItem[]> {
+  const res = await fetch("/api/components/categories");
+  return parseJson<CategoryCatalogItem[]>(res);
+}
+
 export async function ingestDatasheet(params: {
   file: File;
   hint_mpn: string;
   origin_type: string;
   unit_price_cny?: string;
+  category?: string;
   engineerKey: string;
 }): Promise<Record<string, unknown>> {
   const fd = new FormData();
@@ -125,10 +132,55 @@ export async function ingestDatasheet(params: {
   if (params.unit_price_cny && params.unit_price_cny.trim()) {
     fd.append("unit_price_cny", params.unit_price_cny.trim());
   }
+  if (params.category && params.category.trim()) {
+    fd.append("category", params.category.trim());
+  }
   const res = await fetch("/api/datasheets/ingest", {
     method: "POST",
     headers: { "X-Engineer-Key": params.engineerKey },
     body: fd,
+  });
+  return parseJson<Record<string, unknown>>(res);
+}
+
+export async function upsertDomesticComponent(
+  payload: {
+    mpn: string;
+    manufacturer: string;
+    category: string;
+    package: string;
+    pin_count?: number;
+    unit_price_cny: number;
+    description?: string;
+    partial_pinout?: boolean;
+    specs: Array<{
+      param_key: string;
+      param_label?: string;
+      rating_type?: "RECOMMENDED" | "ABS_MAX" | "TYPICAL";
+      value_num?: number | null;
+      value_text: string;
+      unit?: string;
+      page_number?: number;
+    }>;
+    pinouts: Array<{
+      pin_number: number;
+      pin_name: string;
+      pin_function?: string;
+      canonical_role?: string;
+      page_number?: number;
+    }>;
+    auto_verify?: boolean;
+    overwrite?: boolean;
+  },
+  engineerKey: string
+): Promise<Record<string, unknown>> {
+  const res = await fetch("/api/components/domestic", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Engineer-Key": engineerKey.trim(),
+    },
+    body: JSON.stringify(payload),
   });
   return parseJson<Record<string, unknown>>(res);
 }
@@ -138,6 +190,9 @@ export interface DeepVerifyLiveResponse {
   cand_status: "existing" | "ingested";
   orig_ingest?: Record<string, unknown> | null;
   cand_ingest?: Record<string, unknown> | null;
+  persisted_audit?: boolean;
+  persist_skipped_reason?: string | null;
+  updated_audit?: ConfirmedAuditResponse | null;
   evaluation: CandidateEvaluation;
 }
 

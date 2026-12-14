@@ -7,6 +7,7 @@ import type {
   WorkingItem,
 } from "../types";
 import type { DraftSourceKind } from "./PrescreenStage";
+import { hasQuantityError, inferErrorFieldKey } from "../utils/conditionValidation";
 import {
   AlertIcon,
   ArrowLeftIcon,
@@ -171,15 +172,22 @@ export const ConfirmStage = memo(function ConfirmStage({
   const handleSubmitAudit = useCallback(() => {
     if (auditBusy || prescreenBusy || singleSchemaBusy || selectedItems.length === 0) return;
 
-    // 校验已选器件中的输入错误或必填缺失，精确定位到具体器件和字段
+    // 校验已选器件中的输入错误或必填缺失，精确定位到具体器件和真实出错字段
     for (const it of selectedItems) {
       if (it.input_errors && it.input_errors.length > 0) {
-        const focusId = `qty-fix-${it.uid}`;
+        const firstErr = it.input_errors[0];
+        const errFieldKey = inferErrorFieldKey(firstErr);
+        const focusId =
+          errFieldKey === "__qty__"
+            ? `qty-fix-${it.uid}`
+            : errFieldKey !== "__unknown__"
+              ? `cond-${errFieldKey}`
+              : `qty-fix-${it.uid}`;
         pendingFocusFieldRef.current = focusId;
         onSelectItem(it.uid);
         setValidationHint({
           uid: it.uid,
-          fieldKey: "__qty__",
+          fieldKey: errFieldKey,
           message: `请先修正 ${it.designator} (${it.mpn}) 的输入异常：${it.input_errors.join("；")}`,
         });
         return;
@@ -306,7 +314,7 @@ export const ConfirmStage = memo(function ConfirmStage({
                     <div className="confirm-item-sub">
                       <span className="mono">{(it.package || "-").split("_")[0]}</span>
                       <span>·</span>
-                      <span>{it.matched_category || "IC"}</span>
+                      <span>{it.category_label || it.matched_category || "IC"}</span>
                     </div>
                   </div>
                   {checked ? (
@@ -356,18 +364,20 @@ export const ConfirmStage = memo(function ConfirmStage({
                       <AlertIcon size={14} />
                       <span>{activeItem.input_errors.join("；")}</span>
                     </div>
-                    <label className="qty-fix-wrap">
-                      <span>修正数量：</span>
-                      <input
-                        id={`qty-fix-${activeItem.uid}`}
-                        type="text"
-                        inputMode="numeric"
-                        className="field-input tabular"
-                        style={{ width: 84, height: 28 }}
-                        value={activeItem.raw_quantity ?? String(activeItem.quantity)}
-                        onChange={(e) => onUpdateQuantity(activeItem.uid, e.target.value)}
-                      />
-                    </label>
+                    {hasQuantityError(activeItem.input_errors) ? (
+                      <label className="qty-fix-wrap">
+                        <span>修正数量：</span>
+                        <input
+                          id={`qty-fix-${activeItem.uid}`}
+                          type="text"
+                          inputMode="numeric"
+                          className="field-input tabular"
+                          style={{ width: 84, height: 28 }}
+                          value={activeItem.raw_quantity ?? String(activeItem.quantity)}
+                          onChange={(e) => onUpdateQuantity(activeItem.uid, e.target.value)}
+                        />
+                      </label>
+                    ) : null}
                   </div>
                 ) : null}
 
@@ -378,10 +388,14 @@ export const ConfirmStage = memo(function ConfirmStage({
                     const meta = activeItem.fieldMeta[field.key];
                     const isMissing = field.required && strVal.trim() === "";
                     const isLowAi = meta?.source === "ai_vision" && meta?.confidence !== "high";
+                    const hasFieldErr = (activeItem.input_errors ?? []).some(
+                      (err) => inferErrorFieldKey(err) === field.key
+                    );
                     const isFocusedErr =
-                      validationHint?.uid === activeItem.uid &&
-                      validationHint?.fieldKey === field.key;
-                    const isWarn = isMissing || isLowAi;
+                      hasFieldErr ||
+                      (validationHint?.uid === activeItem.uid &&
+                        validationHint?.fieldKey === field.key);
+                    const isWarn = isMissing || isLowAi || hasFieldErr;
 
                     return (
                       <div

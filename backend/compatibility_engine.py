@@ -21,6 +21,7 @@ from backend.cache import cache, compute_digest, make_pair_cache_key
 from backend.config import settings
 from backend.database import BomAudit, Component
 from backend.live_catalog import lookup_live_component, search_live_domestic_candidates
+from backend.taxonomy import normalize_component_category, normalize_pin_role
 from backend.workflow_engine import (
     build_bench_test_checklist,
     evaluate_package_match,
@@ -479,6 +480,19 @@ def _specs_map(comp: Component) -> dict[str, dict[str, Any]]:
     }
 
 
+def _normalize_canonical_role(role: str | None, pin_name: str | None = None) -> str:
+    return normalize_pin_role(role, pin_name)
+
+
+def _infer_subfamily(comp: Component) -> str:
+    return normalize_component_category(
+        mpn=comp.mpn,
+        category_hint=comp.category,
+        description=getattr(comp, "description", ""),
+        pinouts=comp.pinouts,
+    )
+
+
 def _pinouts_map(comp: Component) -> dict[int, dict[str, Any]]:
     return {
         p.pin_number: {
@@ -503,7 +517,7 @@ def _component_fingerprint(comp: Component) -> str:
     for s in comp.specs:
         parts.append(
             f"S:{s.param_key}={s.value_num}:{s.value_text}:{s.page_number}:"
-            f"{getattr(s, 'keyword', '')}:{getattr(s, 'snippet', '')}"
+            f"{getattr(s, 'highlight_keyword', '')}:{getattr(s, 'evidence_snippet', '')}"
         )
     for p in comp.pinouts:
         parts.append(f"P:{p.pin_number}={p.pin_name}:{p.canonical_role}:{p.page_number}")
@@ -523,6 +537,196 @@ def get_missing_required_conditions(category: str | None, subcircuit: dict[str, 
         if fval is None or (isinstance(fval, str) and not fval.strip()):
             missing.append(sf["key"])
     return missing
+
+
+_REVALIDATED_CONDITION_ERROR_TOKENS = (
+    "Design_Vin_Max",
+    "最高输入电压",
+    "Design_Vin_Min",
+    "最低输入电压",
+    "Vout_Target",
+    "目标输出电压",
+    "Iload_A",
+    "负载电流",
+    "Rtop_kohm",
+    "Rbot_kohm",
+    "反馈下分压电阻",
+    "Inductor_uH",
+    "Tamb_C",
+    "MCU_IO_V",
+    "vin_mode",
+    "输入电压模式",
+    "波动输入模式",
+    "Cout_Type",
+    "输出电容类型",
+    "EN_Net",
+    "使能连接网络",
+)
+
+CONDITION_COMPARE_KEYS = (
+    "vin_mode",
+    "design_vin_max",
+    "design_vin_min",
+    "vout_target",
+    "iload_a",
+    "tamb_c",
+    "rtop_kohm",
+    "rbot_kohm",
+    "inductor_uh",
+    "cout_type",
+    "en_net",
+    "mcu_io_v",
+)
+
+
+def normalize_and_validate_subcircuit(
+    raw_subcircuit: dict[str, Any] | None,
+    category: str | None = None,
+    existing_errors: list[str] | None = None,
+) -> tuple[dict[str, Any], list[str], list[str]]:
+    """
+    P1-02 统一工况解析与校验入口（供 /api/compare、/api/workflow/audit-confirmed、/api/workflow/deep-verify-live 共用）：
+    - 统一解析带物理单位数值并拦截非法单位与 inf/NaN
+    - 统一校验正数/非负边界与 Vin_min <= Vin_max
+    - 统一归一化枚举（vin_mode / cout_type / en_net）并拒绝未知枚举
+    - 统一校验条件必填：vin_mode=range 必须提供 design_vin_min
+    - 若传入 category，同时返回静态必填缺失字段列表
+    """
+    sub = dict(raw_subcircuit or {})
+    errors: list[str] = [
+        str(e)
+        for e in (existing_errors or [])
+        if str(e).strip() and not any(tok in str(e) for tok in _REVALIDATED_CONDITION_ERROR_TOKENS)
+    ]
+
+    def _pnum(key: str, kind: str, label: str) -> float | None:
+        val = sub.get(key)
+        if val is None or val == "":
+            return None
+        return parse_unit_float(str(val), kind, label, errors)
+
+    vin_max = _pnum("design_vin_max", "voltage", "Design_Vin_Max")
+    vin_min = _pnum("design_vin_min", "voltage", "Design_Vin_Min")
+    vout_target = _pnum("vout_target", "voltage", "Vout_Target")
+    iload_a = _pnum("iload_a", "current", "Iload_A")
+    tamb_c = _pnum("tamb_c", "temp", "Tamb_C")
+    rtop_kohm = _pnum("rtop_kohm", "resistance_kohm", "Rtop_kohm")
+    rbot_kohm = _pnum("rbot_kohm", "resistance_kohm", "Rbot_kohm")
+    inductor_uh = _pnum("inductor_uh", "inductance_uh", "Inductor_uH")
+    mcu_io_v = _pnum("mcu_io_v", "voltage", "MCU_IO_V")
+
+    if vin_max is not None and vin_max <= 0:
+        errors.append(f"最高输入电压 Design_Vin_Max({vin_max}V) 必须大于 0V")
+    if vin_min is not None and vin_min <= 0:
+        errors.append(f"最低输入电压 Design_Vin_Min({vin_min}V) 必须大于 0V")
+    if vin_max is not None and vin_min is not None and vin_min > vin_max:
+        errors.append(f"最低输入电压 Design_Vin_Min({vin_min}V) 不能大于最高输入电压 Design_Vin_Max({vin_max}V)")
+    if vout_target is not None and vout_target <= 0:
+        errors.append(f"目标输出电压 Vout_Target({vout_target}V) 必须大于 0V")
+    if iload_a is not None and iload_a < 0:
+        errors.append(f"负载电流 Iload_A({iload_a}A) 不能为负数")
+    if rtop_kohm is not None and rtop_kohm < 0:
+        errors.append(f"反馈上分压电阻 Rtop_kohm({rtop_kohm}kΩ) 不能为负数")
+    if rbot_kohm is not None and rbot_kohm <= 0:
+        errors.append(f"反馈下分压电阻 Rbot_kohm({rbot_kohm}kΩ) 必须大于 0")
+    if inductor_uh is not None and inductor_uh <= 0:
+        errors.append(f"功率电感 Inductor_uH({inductor_uh}µH) 必须大于 0")
+    if mcu_io_v is not None and mcu_io_v <= 0:
+        errors.append(f"逻辑电平 MCU_IO_V({mcu_io_v}V) 必须大于 0V")
+
+    raw_vin_mode = sub.get("vin_mode")
+    vin_mode_norm, vin_mode_err = normalize_enum_field("vin_mode", raw_vin_mode)
+    if vin_mode_err:
+        errors.append(vin_mode_err)
+        vin_mode = str(raw_vin_mode or "").strip().lower()
+    else:
+        vin_mode = vin_mode_norm or "fixed"
+        if vin_mode == "range" and vin_min is None:
+            errors.append("波动输入模式 (vin_mode=range) 必须填写最低输入电压 Design_Vin_Min，禁止以最高电压替代低压边界")
+
+    cout_norm, cout_err = normalize_enum_field("cout_type", sub.get("cout_type"))
+    if cout_err:
+        errors.append(cout_err)
+    en_norm, en_err = normalize_enum_field("en_net", sub.get("en_net"))
+    if en_err:
+        errors.append(en_err)
+
+    normalized = {
+        "vin_mode": vin_mode,
+        "design_vin_max": vin_max,
+        "design_vin_min": vin_min,
+        "vout_target": vout_target,
+        "iload_a": iload_a,
+        "tamb_c": tamb_c,
+        "rtop_kohm": rtop_kohm,
+        "rbot_kohm": rbot_kohm,
+        "inductor_uh": inductor_uh,
+        "cout_type": cout_norm,
+        "en_net": en_norm,
+        "mcu_io_v": mcu_io_v,
+    }
+    if sub.get("designator"):
+        normalized["designator"] = str(sub.get("designator")).strip()
+    if sub.get("comment"):
+        normalized["comment"] = str(sub.get("comment")).strip()
+
+    missing_req = get_missing_required_conditions(category, normalized) if category else []
+    return normalized, errors, missing_req
+
+
+def apply_condition_gate_to_eval(
+    eval_res: dict[str, Any],
+    input_errors: list[str],
+    missing_req: list[str],
+) -> dict[str, Any]:
+    """P1-02：将统一的工况输入错误与必填缺失门禁施加到单个评估结果，保证三入口结论一致"""
+    if not input_errors and not missing_req:
+        return eval_res
+
+    out = dict(eval_res)
+    out["can_adopt_zero_mod"] = False
+    out["can_adopt_max_saving"] = False
+    issues = list(out.get("issues") or [])
+
+    if missing_req:
+        out["missing_required_fields"] = list(missing_req)
+        miss_msg = f"缺少必填工况字段: {', '.join(missing_req)}（禁止自动采纳，请补全后复审）"
+        if miss_msg not in issues:
+            issues.insert(0, miss_msg)
+
+    if input_errors:
+        out["input_errors"] = list(input_errors)
+        for err in reversed(input_errors):
+            if err not in issues:
+                issues.insert(0, err)
+        out["status"] = "RED"
+        out["engineering_advice"] = "【红灯硬阻断】违背电路物理或输入合法性约束，严禁替换！原因：" + "；".join(issues) + "。"
+    elif out.get("status") != "RED":
+        out["status"] = "REVIEW_REQUIRED"
+        out["engineering_advice"] = "【待工程复核 · 禁止自动采纳】" + "；".join(issues) + "。"
+
+    out["issues"] = issues
+    return out
+
+
+def subcircuits_match(base_sub: dict[str, Any] | None, target_sub: dict[str, Any] | None) -> bool:
+    """P1-01：核对深度核验请求工况与原审查记录工况是否一致"""
+    a_norm, a_errs, _ = normalize_and_validate_subcircuit(base_sub)
+    b_norm, b_errs, _ = normalize_and_validate_subcircuit(target_sub)
+    if bool(a_errs) != bool(b_errs):
+        return False
+    for k in CONDITION_COMPARE_KEYS:
+        av = a_norm.get(k)
+        bv = b_norm.get(k)
+        if isinstance(av, (int, float)) and isinstance(bv, (int, float)):
+            if abs(float(av) - float(bv)) > 1e-6:
+                return False
+        else:
+            sa = "" if av is None else str(av).strip().upper()
+            sb = "" if bv is None else str(bv).strip().upper()
+            if sa != sb:
+                return False
+    return True
 
 
 def _call_maas_engineering_advice(orig_mpn: str, cand_mpn: str, status: str, issues: list[str], eco_patches: list[dict[str, Any]]) -> str | None:
@@ -613,25 +817,33 @@ def evaluate_pair(
         issues.append(f"封装由 {orig.package} 变为 {cand.package}，需修改 PCB 封装焊盘")
 
     pin_to_pin = bool(same_pkg and orig_pins and cand_pins and not partial_pinout)
+    pin_conflict_nums: list[int] = []
+    pin_missing_nums: list[int] = []
+    pin_matched_count = 0
     all_pin_nums = sorted(set(orig_pins.keys()) | set(cand_pins.keys()))
     for pnum in all_pin_nums:
         op = orig_pins.get(pnum)
         cp = cand_pins.get(pnum)
         if op and cp:
-            matched = op["canonical_role"].upper() == cp["canonical_role"].upper()
+            op_role_norm = _normalize_canonical_role(op["canonical_role"], op["pin_name"])
+            cp_role_norm = _normalize_canonical_role(cp["canonical_role"], cp["pin_name"])
+            matched = op_role_norm == cp_role_norm
             p_status = "GREEN" if matched else ("YELLOW" if not same_pkg else "RED")
-            if not matched:
+            if matched:
+                pin_matched_count += 1
+            else:
                 pin_to_pin = False
                 if same_pkg:
+                    pin_conflict_nums.append(pnum)
                     escalate("RED")
-                    issues.append(f"同封装 Pin {pnum} 功能冲突（原 {op['pin_name']}[{op['canonical_role']}] vs 国产 {cp['pin_name']}[{cp['canonical_role']}]），原板直贴存在短路烧板风险")
+                    issues.append(f"同封装 Pin {pnum} 功能冲突（原 {op['pin_name']}[{op_role_norm}] vs 国产 {cp['pin_name']}[{cp_role_norm}]），原板直贴存在短路烧板风险")
             pin_comparisons.append(
                 {
                     "pin_number": pnum,
                     "orig_name": op["pin_name"],
                     "cand_name": cp["pin_name"],
-                    "orig_role": op["canonical_role"],
-                    "cand_role": cp["canonical_role"],
+                    "orig_role": op_role_norm,
+                    "cand_role": cp_role_norm,
                     "status": p_status,
                     "orig_page": op["page_number"],
                     "cand_page": cp["page_number"],
@@ -640,6 +852,7 @@ def evaluate_pair(
         else:
             pin_to_pin = False
             if same_pkg:
+                pin_missing_nums.append(pnum)
                 escalate("REVIEW_REQUIRED")
                 issues.append(f"同封装引脚 Pin {pnum} 存在单侧缺漏，需人工复核手册引脚图")
             pin_comparisons.append(
@@ -764,6 +977,12 @@ def evaluate_pair(
         )
 
     # ---------------- 调用 CA-ZDSA v2.1 五维电路耦合与最坏工况复验引擎 ----------------
+    pin_check_summary = {
+        "compared_count": len(all_pin_nums),
+        "matched_count": pin_matched_count,
+        "conflict_pins": pin_conflict_nums,
+        "missing_pins": pin_missing_nums,
+    }
     ca_res = run_ca_zdsa_verification(
         orig_mpn=orig.mpn,
         orig_pkg=orig.package,
@@ -777,6 +996,7 @@ def evaluate_pair(
         pin_to_pin=pin_to_pin,
         partial_pinout=partial_pinout,
         subcircuit=sub,
+        pin_check_summary=pin_check_summary,
     )
 
     # 严格向上聚合所有子检查状态（彻底消灭“热子项黄灯但总体 GREEN”的 P0 漏洞！）
@@ -1427,6 +1647,23 @@ def audit_bom(
             )
             continue
 
+        # 若本地库命中的原件本身已是国产芯片，直接标记为无需再做国产替代（与 live_lcsc 口径一致）
+        if getattr(orig, "origin_type", "imported") == "domestic":
+            green_c += 1
+            results.append(
+                {
+                    "bom_item": item,
+                    "item_uid": item.get("item_uid") or f"{item.get('designator', '')}-{item.get('mpn', '')}",
+                    "matched": True,
+                    "adopted": False,
+                    "best_status": "GREEN",
+                    "best_candidate": None,
+                    "all_candidates": [],
+                    "note": f"经 RDS 芯片库核对，{orig.mpn}（{orig.manufacturer}）本身已是国产芯片，无需再做国产替代。",
+                }
+            )
+            continue
+
         # F01 + BE-02：按解析出的器件品类严格校验必填工况字段（与 /api/compare 共用同一门禁）
         missing_req_keys = get_missing_required_conditions(orig.category, item)
         if missing_req_keys:
@@ -1457,11 +1694,14 @@ def audit_bom(
             priced_items_count += 1
             cost_before += orig.unit_price_cny * qty
 
-        domestic_cands = (
-            db.query(Component)
+        orig_subfamily = _infer_subfamily(orig)
+        domestic_cands = [
+            c
+            for c in db.query(Component)
             .filter(Component.category == orig.category, Component.origin_type == "domestic", Component.mpn != orig.mpn)
             .all()
-        )
+            if _infer_subfamily(c) == orig_subfamily
+        ]
         raw_evaluations: list[dict[str, Any]] = []
         for c in domestic_cands:
             ev = dict(evaluate_pair(orig, c, design_vin_max=item.get("design_vin_max"), subcircuit=item))
@@ -1612,3 +1852,142 @@ def audit_bom(
     db.commit()
     summary["audit_id"] = audit_row.id
     return summary
+
+
+def recompute_audit_summary(stored: dict[str, Any]) -> dict[str, Any]:
+    """
+    P1-01：深度核验回写后，按原审查记录的 mode / mod_tolerance / package_preference
+    完整重排所有条目候选、重判 adopted、重算状态计数与成本汇总，确保明细、汇总、数据库列与 Excel 100% 一致。
+    """
+    norm_tol = (str(stored.get("mod_tolerance") or "")).strip().upper() or None
+    raw_mode = str(stored.get("mode") or "zero_mod")
+    if norm_tol in ("L0", "L1", "L2"):
+        norm_mode = "zero_mod" if norm_tol == "L0" else "max_saving"
+    else:
+        norm_mode = "max_saving" if raw_mode == "max_saving" else "zero_mod"
+        norm_tol = "L1" if norm_mode == "max_saving" else "L0"
+
+    has_pkg_pref = stored.get("package_preference") is not None
+    items = stored.get("items") or []
+
+    green_c = yellow_c = red_c = review_c = unmatched_c = adopted_c = 0
+    eco_patch_total = 0
+    cost_before = 0.0
+    cost_after = 0.0
+    priced_items_count = 0
+
+    for entry in items:
+        bi = entry.get("bom_item") or {}
+        row_errs = list(bi.get("input_errors") or [])
+        missing_req = list(bi.get("missing_required_fields") or [])
+        has_qty_error = bool(bi.get("has_quantity_error")) or any("Quantity" in e or "数量" in e for e in row_errs)
+        blocked_by_input = bool(row_errs or missing_req)
+        qty = int(bi.get("quantity") or 1)
+
+        matched = bool(entry.get("matched"))
+        if not matched:
+            entry["adopted"] = False
+            if entry.get("best_status") == "REVIEW_REQUIRED":
+                review_c += 1
+            else:
+                unmatched_c += 1
+            continue
+
+        cands = list(entry.get("all_candidates") or [])
+        if cands:
+            if blocked_by_input:
+                patched_cands: list[dict[str, Any]] = []
+                for ev_item in cands:
+                    ev_copy = dict(ev_item)
+                    ev_copy["can_adopt_zero_mod"] = False
+                    ev_copy["can_adopt_max_saving"] = False
+                    if ev_copy.get("status") != "RED":
+                        ev_copy["status"] = "REVIEW_REQUIRED"
+                    patched_cands.append(ev_copy)
+                cands = patched_cands
+
+            cands = _rank_candidates(
+                cands,
+                norm_mode,
+                mod_tolerance=norm_tol,
+                apply_pkg_bonus=has_pkg_pref,
+            )
+            entry["all_candidates"] = cands
+            best = cands[0]
+            entry["best_candidate"] = best
+            st = str(best.get("status") or "REVIEW_REQUIRED")
+            entry["best_status"] = st
+
+            is_provisional_only = (
+                entry.get("catalog_source") == "live_lcsc"
+                and str(best.get("cand_verification_status") or "") == "PROVISIONAL_LIVE"
+            )
+
+            if is_provisional_only:
+                entry["adopted"] = False
+                if st == "RED":
+                    red_c += 1
+                else:
+                    review_c += 1
+                continue
+
+            # 本地核验或已完成深度核验升级的条目：按与 audit_bom 一致的口径计入汇总与成本
+            if st == "GREEN":
+                green_c += 1
+            elif st == "YELLOW":
+                yellow_c += 1
+            elif st == "REVIEW_REQUIRED":
+                review_c += 1
+            else:
+                red_c += 1
+
+            adopted = False
+            if not blocked_by_input:
+                if norm_mode == "zero_mod" and bool(best.get("can_adopt_zero_mod")):
+                    adopted = True
+                elif norm_mode == "max_saving" and bool(best.get("can_adopt_max_saving")):
+                    adopted = True
+            entry["adopted"] = adopted
+
+            orig_price = float(best.get("orig_price_cny") or 0.0)
+            cand_price = float(best.get("cand_price_cny") or 0.0)
+            if not has_qty_error:
+                priced_items_count += 1
+                cost_before += orig_price * qty
+                if adopted:
+                    adopted_c += 1
+                    cost_after += cand_price * qty
+                    eco_patch_total += len([p for p in (best.get("eco_patches") or []) if p.get("verified")])
+                else:
+                    cost_after += orig_price * qty
+        else:
+            entry["adopted"] = False
+            st = str(entry.get("best_status") or "UNMATCHED")
+            if st == "GREEN":
+                green_c += 1
+            elif st == "REVIEW_REQUIRED":
+                review_c += 1
+            elif st == "RED":
+                red_c += 1
+            else:
+                unmatched_c += 1
+
+    total_n = len(items)
+    priced_cov_pct = round((priced_items_count / total_n) * 100.0, 1) if total_n > 0 else 0.0
+    saving_pct = round(((cost_before - cost_after) / cost_before) * 100.0, 1) if cost_before > 0 else 0.0
+
+    stored["total_items"] = total_n
+    stored["adopted_count"] = adopted_c
+    stored["green_count"] = green_c
+    stored["yellow_count"] = yellow_c
+    stored["review_count"] = review_c
+    stored["red_count"] = red_c
+    stored["unmatched_count"] = unmatched_c
+    stored["priced_items_count"] = priced_items_count
+    stored["priced_coverage_pct"] = priced_cov_pct
+    stored["eco_patch_total"] = eco_patch_total
+    stored["cost_before_cny"] = round(cost_before, 2)
+    stored["cost_after_cny"] = round(cost_after, 2)
+    stored["cost_saving_cny"] = round(cost_before - cost_after, 2)
+    stored["cost_saving_pct"] = saving_pct
+    return stored

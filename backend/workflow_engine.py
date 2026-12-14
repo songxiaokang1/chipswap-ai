@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from backend.config import settings
 from backend.database import Component
 from backend.live_catalog import lookup_live_component
+from backend.taxonomy import get_category_label
 
 # ==================== 1. 动态工况 Schema 定义 ====================
 
@@ -192,9 +193,14 @@ CATEGORY_CONDITION_SCHEMAS: dict[str, list[dict[str, Any]]] = {
     "DC-DC-Adj": [_F_VIN, _F_VIN_MIN, _F_VIN_MODE, _F_VOUT, _F_ILOAD_REQ, _F_RTOP, _F_RBOT, _F_EN_NET, _F_INDUCTOR, _F_TAMB],
     "DC-DC-SOT23": [_F_VIN, _F_VIN_MIN, _F_VIN_MODE, _F_VOUT, _F_ILOAD_REQ, _F_RTOP, _F_RBOT, _F_EN_NET, _F_INDUCTOR, _F_TAMB],
     "DC-DC-Fixed": [_F_VIN, _F_VIN_MIN, _F_VIN_MODE, _F_VOUT, _F_ILOAD_REQ, _F_EN_NET, _F_INDUCTOR, _F_TAMB],
+    "DC-DC-Boost": [_F_VIN, _F_VIN_MIN, _F_VIN_MODE, _F_VOUT, _F_ILOAD_REQ, _F_RTOP, _F_RBOT, _F_EN_NET, _F_INDUCTOR, _F_TAMB],
     "LDO": [_F_VIN, _F_VIN_MIN, _F_VIN_MODE, _F_VOUT, _F_ILOAD_REQ, _F_COUT_TYPE, _F_TAMB],
+    "Battery-Charger": [_F_VIN, _F_ILOAD_OPT, _F_TAMB],
     "OpAmp": [_F_VIN, _F_ILOAD_OPT, _F_TAMB],
+    "Timer": [_F_VIN, _F_ILOAD_OPT, _F_TAMB],
     "Interface": [_F_VIN, _F_MCU_IO_REQ, _F_TAMB],
+    "CAN": [_F_VIN, _F_MCU_IO_REQ, _F_TAMB],
+    "EEPROM-I2C": [_F_VIN, _F_MCU_IO_OPT, _F_TAMB],
     "MCU": [_F_VIN, _F_MCU_IO_OPT, _F_TAMB],
     "USB-UART": [_F_VIN, _F_MCU_IO_OPT, _F_TAMB],
 }
@@ -206,9 +212,14 @@ TYPICAL_CONDITIONS_BY_CATEGORY: dict[str, dict[str, Any]] = {
     "DC-DC-Adj": {"design_vin_max": 12.0, "vout_target": 5.0, "iload_a": 1.0, "rtop_kohm": 30.9, "rbot_kohm": 10.0, "en_net": "FLOAT", "tamb_c": 55},
     "DC-DC-SOT23": {"design_vin_max": 12.0, "vout_target": 3.3, "iload_a": 0.6, "rtop_kohm": 30.9, "rbot_kohm": 10.0, "en_net": "GPIO", "tamb_c": 55},
     "DC-DC-Fixed": {"design_vin_max": 24.0, "vout_target": 5.0, "iload_a": 1.5, "en_net": "GND", "tamb_c": 55},
+    "DC-DC-Boost": {"design_vin_max": 5.0, "vout_target": 12.0, "iload_a": 0.5, "rtop_kohm": 191.0, "rbot_kohm": 10.0, "en_net": "VIN", "tamb_c": 55},
     "LDO": {"design_vin_max": 5.0, "vout_target": 3.3, "iload_a": 0.3, "cout_type": "MLCC", "tamb_c": 55},
+    "Battery-Charger": {"design_vin_max": 5.0, "iload_a": 0.5, "tamb_c": 55},
     "OpAmp": {"design_vin_max": 12.0, "iload_a": 0.02, "tamb_c": 55},
+    "Timer": {"design_vin_max": 5.0, "iload_a": 0.02, "tamb_c": 55},
     "Interface": {"design_vin_max": 5.0, "mcu_io_v": "3.3", "tamb_c": 55},
+    "CAN": {"design_vin_max": 5.0, "mcu_io_v": "3.3", "tamb_c": 55},
+    "EEPROM-I2C": {"design_vin_max": 3.3, "mcu_io_v": "3.3", "tamb_c": 55},
     "MCU": {"design_vin_max": 3.3, "mcu_io_v": "3.3", "tamb_c": 55},
     "USB-UART": {"design_vin_max": 5.0, "mcu_io_v": "3.3", "tamb_c": 55},
     "MOSFET": {"design_vin_max": 12.0, "iload_a": 1.0, "tamb_c": 55},
@@ -831,6 +842,12 @@ def _build_prefilled_item(
     catalog_source = "local_verified" if comp is not None else ("live_lcsc" if live_info is not None else "unknown")
     resolved_mpn = comp.mpn if comp else (live_info["mpn"] if live_info else mpn)
     resolved_pkg = package or (comp.package if comp else (live_info.get("package", "") if live_info else ""))
+    resolved_origin = (
+        getattr(comp, "origin_type", "imported")
+        if comp is not None
+        else (str(live_info.get("origin_type") or "unknown") if live_info else "unknown")
+    )
+    is_already_domestic = resolved_origin == "domestic"
 
     return {
         "designator": designator or "U1",
@@ -838,6 +855,8 @@ def _build_prefilled_item(
         "raw_mpn": mpn,
         "lcsc_code": lcsc_code or (live_info.get("lcsc_code", "") if live_info else ""),
         "manufacturer": comp.manufacturer if comp else (live_info.get("manufacturer", "") if live_info else ""),
+        "origin_type": resolved_origin,
+        "is_already_domestic": is_already_domestic,
         "matched_in_db": comp is not None,
         "matched_live": live_info is not None,
         "catalog_source": catalog_source,
@@ -845,14 +864,15 @@ def _build_prefilled_item(
         "live_lcsc_url": live_info.get("lcsc_url", "") if live_info else "",
         "live_unit_price_cny": live_info.get("unit_price_cny") if live_info else None,
         "matched_category": matched_category,
+        "category_label": get_category_label(matched_category),
         "package": resolved_pkg,
         "quantity": max(1, int(quantity or 1)),
         "raw_quantity": raw_quantity,
         "row_number": row_number,
-        "input_errors": list(input_errors or []),
-        "selected_by_default": comp is not None or live_info is not None,
+        "input_errors": [] if is_already_domestic else list(input_errors or []),
+        "selected_by_default": False if is_already_domestic else (comp is not None or live_info is not None),
         "prefilled_subcircuit": prefilled,
-        "missing_required_fields": missing_required,
+        "missing_required_fields": [] if is_already_domestic else missing_required,
         "typical_defaults": TYPICAL_CONDITIONS_BY_CATEGORY.get(matched_category or "General-IC", TYPICAL_CONDITIONS_BY_CATEGORY["General-IC"]),
         "condition_schema": schema,
     }
@@ -943,6 +963,8 @@ def prescreen_bom_items(
             live_hits += 1
         detected.append(built)
 
+    already_domestic_count = sum(1 for d in detected if d.get("is_already_domestic"))
+    need_sub_count = len(detected) - already_domestic_count
     input_errors_summary = [
         {
             "row_number": d.get("row_number"),
@@ -951,22 +973,24 @@ def prescreen_bom_items(
             "errors": d.get("input_errors", []),
         }
         for d in detected
-        if d.get("input_errors")
+        if d.get("input_errors") and not d.get("is_already_domestic")
     ]
-    live_hint = f"，其中 {live_hits} 颗库外型号已通过立创实时库自动识别品类与参考规格" if live_hits else ""
+    dom_hint = f"、标出 {already_domestic_count} 颗已是国产芯片（自动跳过，不进入工况确认）" if already_domestic_count else ""
+    live_hint = f"，其中 {live_hits} 颗库外型号已通过立创实时库自动识别" if live_hits else ""
     err_hint = f"；发现 {len(input_errors_summary)} 行解析异常（请修正数量/单位后再确认）" if input_errors_summary else ""
     return {
         "prescreen_mode": prescreen_mode,
         "total_rows_scanned": len(parsed_items),
         "filtered_passive_count": len(filtered_designators),
         "filtered_designators": filtered_designators[:50],
+        "already_domestic_count": already_domestic_count,
         "live_matched_count": live_hits,
         "input_errors_count": len(input_errors_summary),
         "input_errors_summary": input_errors_summary,
         "detected_items": detected,
         "message": (
-            f"已扫描 {len(parsed_items)} 行 BOM，自动过滤 {len(filtered_designators)} 颗无源/接插件，"
-            f"识别 {len(detected)} 颗待确认 IC{live_hint}{err_hint}（请核对缺失或假设工况后进入预审）。"
+            f"已扫描 {len(parsed_items)} 行 BOM，自动过滤 {len(filtered_designators)} 颗无源/接插件{dom_hint}，"
+            f"识别 {need_sub_count} 颗待替代 IC{live_hint}{err_hint}。"
         ),
     }
 

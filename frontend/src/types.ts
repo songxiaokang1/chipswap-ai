@@ -31,6 +31,7 @@ export interface ComponentRecord {
   manufacturer: string;
   origin_type: "imported" | "domestic";
   category: string;
+  category_label?: string;
   package: string;
   pin_count: number;
   unit_price_cny: number;
@@ -96,10 +97,22 @@ export interface PrefilledField {
   confidence: "high" | "medium" | "low";
 }
 
+export interface CategoryCatalogItem {
+  key: string;
+  label: string;
+  group: string;
+  domestic_count: number;
+  imported_count: number;
+  total_count: number;
+}
+
 export interface WorkingItem {
   uid: string;
   designator: string;
   mpn: string;
+  manufacturer?: string;
+  origin_type?: string;
+  is_already_domestic?: boolean;
   lcsc_code?: string;
   catalog_source?: "local_verified" | "live_lcsc" | "unknown";
   matched_live?: boolean;
@@ -111,6 +124,7 @@ export interface WorkingItem {
   input_errors?: string[];
   matched_in_db: boolean;
   matched_category: string | null;
+  category_label?: string;
   selected: boolean;
   subcircuit: Record<string, string | number | null>;
   fieldMeta: Record<string, { source: PrefilledField["source"]; confidence: PrefilledField["confidence"] }>;
@@ -123,6 +137,8 @@ export interface PrescreenItemDto {
   raw_mpn: string;
   lcsc_code?: string;
   manufacturer?: string;
+  origin_type?: string;
+  is_already_domestic?: boolean;
   catalog_source?: "local_verified" | "live_lcsc" | "unknown";
   matched_live?: boolean;
   live_pdf_url?: string;
@@ -131,6 +147,7 @@ export interface PrescreenItemDto {
   typical_defaults?: Record<string, string | number>;
   matched_in_db: boolean;
   matched_category: string | null;
+  category_label?: string;
   package: string;
   quantity: number;
   raw_quantity?: string | null;
@@ -147,6 +164,7 @@ export interface PrescreenResponse {
   total_rows_scanned?: number;
   filtered_passive_count?: number;
   filtered_designators?: string[];
+  already_domestic_count?: number;
   pdf_page_scanned?: number | null;
   pdf_total_pages?: number | null;
   input_errors_count?: number;

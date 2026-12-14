@@ -13,6 +13,7 @@ import pymupdf as fitz  # PyMuPDF
 from sqlalchemy.orm import Session
 
 from backend.component_validator import validate_component_record
+from backend.taxonomy import normalize_component_category, normalize_pin_role
 from backend.config import DATASHEET_DIR, settings
 from backend.database import Component, ComponentPinout, ComponentSpec
 
@@ -435,11 +436,17 @@ def ingest_datasheet_pdf(
             m = re.search(r"[+-]?\d+(?:\.\d+)?", str(val))
             return float(m.group(0)) if m else default
 
+    norm_category = normalize_component_category(
+        mpn=mpn,
+        category_hint=str(parsed.get("category") or (existing_comp.category if existing_comp else "") or "General-IC"),
+        description=str(parsed.get("description") or ""),
+        pinouts=parsed.get("pinouts") or [],
+    )
     comp = existing_comp
     if comp:
         comp.manufacturer = str(parsed.get("manufacturer") or comp.manufacturer or "Unknown")
         comp.origin_type = str(parsed.get("origin_type") or comp.origin_type or "domestic")
-        comp.category = str(parsed.get("category") or comp.category or "General-IC")
+        comp.category = norm_category
         comp.package = str(parsed.get("package") or comp.package or "SOIC-8")
         comp.pin_count = _safe_int(parsed.get("pin_count"), comp.pin_count or 0)
         comp.unit_price_cny = _safe_float(parsed.get("unit_price_cny"), comp.unit_price_cny or 1.0) or 1.0
@@ -456,7 +463,7 @@ def ingest_datasheet_pdf(
             mpn=mpn,
             manufacturer=str(parsed.get("manufacturer") or "Unknown"),
             origin_type=str(parsed.get("origin_type") or "domestic"),
-            category=str(parsed.get("category") or "General-IC"),
+            category=norm_category,
             package=str(parsed.get("package") or "SOIC-8"),
             pin_count=_safe_int(parsed.get("pin_count"), 0),
             unit_price_cny=_safe_float(parsed.get("unit_price_cny"), 1.0) or 1.0,
@@ -503,7 +510,7 @@ def ingest_datasheet_pdf(
                 pin_number=pnum,
                 pin_name=pname,
                 pin_function=str(pin.get("pin_function", "")),
-                canonical_role=str(pin.get("canonical_role") or pname).upper(),
+                canonical_role=normalize_pin_role(str(pin.get("canonical_role") or ""), pname),
                 page_number=max(1, _safe_int(pin.get("page_number"), 1)),
             )
         )
